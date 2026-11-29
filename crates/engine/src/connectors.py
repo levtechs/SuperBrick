@@ -158,7 +158,129 @@ def _drag_index(key):
 
 # LDCad finger centres etc.: shared with sb-dev parity's bench reference.
 import cad_snap_rules
+from collections import OrderedDict
 cad_snap_rules.apply(snaps)
+
+# --- Narrow phase, fast and exact. ---
+# physics.ray_inside tests every overlap point against every triangle of the part (a points x
+# triangles x 3 tensor per ray), so a model with many clashes between parts at odd angles spent
+# minutes in it.  Here a point's ray meets only the triangles whose shadow along the ray reaches
+# the point's cell of a grid built once per part and ray, and a point's vote stops once 3 of the
+# 5 rays agree.  The hit test and the majority are ray_inside's, number for number, so the
+# answers are the same.
+class _RayGrid:
+    """One part's triangles seen along one ray: a grid over the plane across the ray that lists,
+    for each cell, the triangles whose shadow reaches it."""
+    EPS = 1e-4       # LDU each shadow is pushed out by, far more than the hit test rounds by ...
+    SLIVER = 1e-6    # ... except for a triangle seen nearly edge-on (the sine of its angle at v0
+                     # below this): those round badly, so every point is tested against them
+
+    def __init__(self, T, d):
+        v0 = T[:, 0]
+        e1, e2 = T[:, 1] - v0, T[:, 2] - v0
+        h = np.cross(d, e2)
+        det = np.einsum("nk,nk->n", e1, h)
+        ok = np.abs(det) > 1e-9
+        inv = np.where(ok, 1.0 / np.where(ok, det, 1.0), 0.0)
+        ids = np.nonzero(ok)[0]
+        self.d, self.v0, self.e1, self.e2, self.h, self.inv = d, v0[ids], e1[ids], e2[ids], h[ids], inv[ids]
+        self.n = len(ids)
+        if not self.n:
+            return
+        sine = np.abs(det[ids]) / (np.linalg.norm(e1[ids], axis=1) * np.linalg.norm(e2[ids], axis=1))
+        self.always = np.nonzero(sine < self.SLIVER)[0]
+        grid = np.nonzero(sine >= self.SLIVER)[0]
+        a = np.array([1.0, 0, 0]) if abs(d[0]) < 0.9 else np.array([0, 0, 1.0])
+        b1 = np.cross(d, a); b1 /= np.linalg.norm(b1)
+        self.B = np.stack([b1, np.cross(d, b1)], 1)          # the plane across the ray
+        if not len(grid):
+            self.origin, self.cell, self.dims = np.zeros(2), 1.0, np.zeros(2, np.int64)
+            self.entries, self.starts = np.zeros(0, np.int64), np.zeros(2, np.int64)
+            return
+        S = T[ids[grid]] @ self.B                             # shadow corners (n, 3, 2)
+        lo, hi = S.min(1) - self.EPS, S.max(1) + self.EPS
+        # each shadow as 3 half-planes N.x <= off, each edge pushed out by EPS; an edge too short
+        # to give a sure direction keeps no half-plane (its triangle's box still bounds it)
+        p, q, r = S, np.roll(S, -1, axis=1), np.roll(S, -2, axis=1)
+        N = np.stack([q[..., 1] - p[..., 1], p[..., 0] - q[..., 0]], -1)
+        N = np.where((np.einsum("nek,nek->ne", N, r - p) > 0)[..., None], -N, N)
+        N = np.where((np.abs(N).sum(-1) < 1e-3)[..., None], 0.0, N)
+        off = np.einsum("nek,nek->ne", N, p) + self.EPS * np.abs(N).sum(-1)
+        self.origin = lo.min(0)
+        extent = hi.max(0) - self.origin
+        self.cell = c = max(float(np.median(np.min(hi - lo, axis=1))), float(extent.max()) / 256.0, 1e-3)
+        self.dims = dims = np.floor(extent / c).astype(np.int64) + 1
+        c0 = np.floor((lo - self.origin) / c).astype(np.int64)
+        c1 = np.minimum(np.floor((hi - self.origin) / c).astype(np.int64), dims - 1)
+        span = c1 - c0 + 1
+        count = span[:, 0] * span[:, 1]
+        tri = np.repeat(np.arange(len(grid)), count)
+        local = np.arange(len(tri)) - np.repeat(np.cumsum(count) - count, count)
+        ny = span[tri, 1]
+        gx, gy = c0[tri, 0] + local // ny, c0[tri, 1] + local % ny
+        # of the cells under a shadow's box, keep those the pushed-out shadow reaches
+        centre = self.origin + (np.stack([gx, gy], 1) + 0.5) * c
+        Nt = N[tri]
+        reach = np.all(np.einsum("mek,mk->me", Nt, centre) - np.abs(Nt).sum(-1) * (c / 2 * (1 + 1e-9))
+                       <= off[tri], axis=1)
+        tri, cell = grid[tri[reach]], (gx * dims[1] + gy)[reach]
+        order = np.argsort(cell, kind="stable")
+        self.entries = tri[order]
+        self.starts = np.searchsorted(cell[order], np.arange(dims[0] * dims[1] + 1))
+
+    def crossings(self, P):
+        """How many triangles each point's ray crosses, counted as physics.ray_inside counts."""
+        m = len(P)
+        none = np.zeros(m, np.int64)
+        if not self.n or not m:
+            return none
+        g = np.floor((P @ self.B - self.origin) / self.cell).astype(np.int64)
+        on = np.all((g >= 0) & (g < self.dims), axis=1)
+        cell = np.where(on, g[:, 0] * self.dims[1] + g[:, 1], 0)
+        cnt = np.where(on, self.starts[cell + 1] - self.starts[cell], 0)
+        total = int(cnt.sum())
+        pi = np.repeat(np.arange(m), cnt)
+        tj = self.entries[np.arange(total) - np.repeat(np.cumsum(cnt) - cnt, cnt) + np.repeat(self.starts[cell], cnt)]
+        if len(self.always):
+            pi = np.concatenate([pi, np.repeat(np.arange(m), len(self.always))])
+            tj = np.concatenate([tj, np.tile(self.always, m)])
+        if not len(pi):
+            return none
+        # ray_inside's hit test on the candidate pairs (the same operations in the same order)
+        s = (P[pi] - self.v0[tj])[None]
+        inv = self.inv[tj]
+        u = np.einsum("mnk,nk->mn", s, self.h[tj])[0] * inv
+        q = np.cross(s, self.e1[tj][None])
+        v = np.einsum("k,mnk->mn", self.d, q)[0] * inv
+        t = np.einsum("mnk,nk->mn", q, self.e2[tj])[0] * inv
+        hit = (u >= 0) & (v >= 0) & (u + v <= 1) & (t > 1e-6)
+        return np.bincount(pi[hit], minlength=m)
+
+_RAY_GRIDS = OrderedDict()   # part name -> its 5 grids, the most recently used last
+_RAY_GRIDS_MAX = 256
+
+def _narrow_inside(body, P):
+    name = body.shape.name
+    grids = _RAY_GRIDS.get(name)
+    if grids is None:
+        T = physics.mesh_tris(name)
+        grids = _RAY_GRIDS[name] = [_RayGrid(T, d) for d in physics._RAYS] if len(T) else []
+        if len(_RAY_GRIDS) > _RAY_GRIDS_MAX:
+            _RAY_GRIDS.popitem(last=False)
+    else:
+        _RAY_GRIDS.move_to_end(name)
+    L = (P - body.t) @ body.R
+    votes = np.zeros(len(L), int)
+    undecided = np.arange(len(L))
+    for i, g in enumerate(grids):
+        if not len(undecided):
+            break
+        votes[undecided] += g.crossings(L[undecided]) % 2
+        v, left = votes[undecided], len(grids) - 1 - i
+        undecided = undecided[(v < 3) & (v + left >= 3)]   # a point is settled once 3 rays agree
+    return votes >= 3
+
+physics.narrow_inside = _narrow_inside
 
 # --- The checker: the bench validator itself, with pair relations cached across requests. ---
 # A relation depends only on the two parts' names and poses, so an edit re-tests only the pairs
@@ -167,6 +289,25 @@ from collections import OrderedDict
 import re as _re
 import validate as _bench_validate
 from scene import Scene as _Scene, make_body as _make_body
+
+# validate._where_words places each clash against the model's corner, and works the corner out
+# again from every part for every clash; with hundreds of clashes that was seconds.  The corner is
+# worked out once per check here, the same way, and the words are the bench's.
+from orient import D as _D
+
+def _where_words(scene, xyz):
+    if xyz is None:
+        return ""
+    lo = getattr(scene, '_corner', None)
+    if lo is None:
+        lo = np.full(3, np.inf)
+        for b in scene.bodies():
+            lo = np.minimum(lo, np.minimum(_D @ b.lo, _D @ b.hi))
+        scene._corner = lo
+    p = _D @ np.asarray(xyz, float) - lo
+    return f"around {p[0] / 20:.1f} studs from the left, {p[2] / 20:.1f} from the back, {p[1] / 8:.1f} plates up"
+
+_bench_validate._where_words = _where_words
 _RELATIONS = OrderedDict()
 _RELATIONS_MAX = 250000
 

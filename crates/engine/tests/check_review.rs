@@ -63,3 +63,20 @@ fn bench_asserts_are_honoured() {
     let report = checker::check(&m, 0).unwrap();
     assert_eq!(report.count("FLOATING"), 0, "{}", report.text);
 }
+
+/// Parts turned to an odd angle go through the narrow phase (the overlap voxels re-tested against
+/// the real triangles).  The numbers are what the bench's own `physics.ray_inside` gives; the
+/// service's faster version must give exactly the same.
+#[test]
+fn turned_parts_are_checked_against_their_triangles() {
+    let turned = "0.866025 0 0.5 0 1 0 -0.5 0 0.866025";
+    let crossing = format!("0 Crossing\n1 4 0 0 0 1 0 0 0 1 0 0 0 1 3001.dat\n1 1 30 0 10 {turned} 3001.dat\n");
+    let report = checker::check(&model(crossing.as_bytes()), 0).unwrap();
+    assert_eq!(report.count("COLLISION"), 1, "{}", report.text);
+    let hit = report.rows[1].hits.iter().find(|h| h.overlap > 0.).unwrap();
+    assert_eq!(hit.overlap, 6827.1, "{}", report.text);
+    let stacked = format!("0 Stacked\n1 4 0 0 0 1 0 0 0 1 0 0 0 1 3001.dat\n1 1 0 -24 0 {turned} 3001.dat\n");
+    let report = checker::check(&model(stacked.as_bytes()), 0).unwrap();
+    let overlap: f64 = report.rows.iter().flat_map(|r| &r.hits).map(|h| h.overlap).sum();
+    assert_eq!(overlap, 342.0, "{}", report.text);
+}
