@@ -60,8 +60,8 @@ sb my-build.sb --user claude edit '{"ops":[{"op":"place","from":"c1","pick":1}]}
 sb mcp --user claude                                  # the same tools as an MCP server (stdio)
 ```
 
-`.mcp.json` registers the MCP server for Claude Code. Details are in
-[Projects (.sb) and agents](#projects-sb-and-agents) below.
+[Using SuperBrick with an agent](AGENTS.md) covers MCP setup for Claude Code and opencode and the
+lego-design skill. Details are in [Projects (.sb) and agents](#projects-sb-and-agents) below.
 
 ## Layout
 
@@ -400,7 +400,7 @@ red, blockers hatched, overlap boxes lettered with how far to move, and the near
 as a candidate set. Units default to LDU; `"units":"grid"` uses studs/plates. Rotations are
 LDraw row order (as written in `.ldr` lines) or shorthands like `"yaw90"`.
 
-Project-root `.mcp.json` registers `sb mcp --user claude`. The older window-socket bridge
+To register the MCP server with an agent, see [AGENTS.md](AGENTS.md). The older window-socket bridge
 (`--mcp-stdio`, `cad-native.sock`) has been removed; open the project file instead.
 
 ## Verify

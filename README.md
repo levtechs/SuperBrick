@@ -26,6 +26,8 @@ project. The agent's changes come to you as drafts, and you accept or reject eac
 - **[Features and controls](docs/FEATURES.md):** a tour of the app, with screenshots.
 - **[opencode plugin](https://github.com/levtechs/opencode-superbrick):** a live SuperBrick view
   beside an opencode chat.
+- **[Using it with an agent](docs/AGENTS.md):** connecting Claude Code, opencode or another MCP
+  client, and installing the [lego-design skill](skills/lego-design).
 - **[Setting up locally](docs/SETUP.md):** building from source, paths, and the agent command
   line and MCP server.
 
