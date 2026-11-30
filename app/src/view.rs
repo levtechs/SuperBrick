@@ -141,7 +141,17 @@ fn make_target(
     }
 }
 pub fn ui(st: &mut State, i: usize, ui: &mut egui::Ui) {
-    let revision = st.snapshot.presentation_revision();
+    // Ghost geometry depends on the drafts and on how the Agents panel shows them.
+    let revision = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        st.snapshot.presentation_revision().hash(&mut h);
+        st.draft_display.hash(&mut h);
+        st.draft_selection.hash(&mut h);
+        h.finish()
+    };
+    let display = st.draft_display;
+    let checked = st.draft_selection.clone();
     let v = &mut st.views[i];
     if v.revision != revision && v.rx.is_none() {
         let snapshot = st.snapshot.clone();
@@ -165,11 +175,23 @@ pub fn ui(st: &mut State, i: usize, ui: &mut egui::Ui) {
                 .collect();
             let mut flags = vec![0; flat.len()];
             for g in snapshot.ghosts(lib.clone(), file) {
-                flags.push(match g.kind {
-                    engine::presentation::GhostKind::Added => render::FLAG_GHOST,
-                    engine::presentation::GhostKind::Removed => render::FLAG_DELETE,
-                    engine::presentation::GhostKind::Stale => render::FLAG_STALE,
-                });
+                use crate::app::DraftDisplay::*;
+                use engine::presentation::GhostKind::*;
+                let flag = match (g.kind, display.of(checked.contains(&g.draft))) {
+                    (_, Hidden) => continue,
+                    (Added, Ghosted) => render::FLAG_GHOST,
+                    (Added, Solid) => 0,
+                    (Removed, Ghosted) => render::FLAG_DELETE,
+                    // Shown solid, a part the draft takes away is simply gone.
+                    (Removed, Solid) => {
+                        if let Some(n) = g.base {
+                            flags[n] |= render::FLAG_HIDDEN;
+                        }
+                        continue;
+                    }
+                    (Stale, _) => render::FLAG_STALE,
+                };
+                flags.push(flag);
                 flat.push(g.part);
                 ids.push(None);
             }

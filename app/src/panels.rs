@@ -829,6 +829,18 @@ pub fn drafts(st: &mut State, ui: &mut egui::Ui) {
         return;
     }
     ui.horizontal(|ui| {
+        use crate::app::DraftDisplay;
+        ui.label("Show proposals:");
+        let tips = [
+            (DraftDisplay::Ghosted, "Ghosted", "See-through, with removed parts in red. Check a draft to see it solid."),
+            (DraftDisplay::Solid, "Solid", "As if accepted: added parts solid, removed parts gone."),
+            (DraftDisplay::Hidden, "Hidden", "Only the accepted model. Check a draft to see it ghosted."),
+        ];
+        for (mode, name, tip) in tips {
+            ui.selectable_value(&mut st.draft_display, mode, name).on_hover_text(tip);
+        }
+    });
+    ui.horizontal(|ui| {
         ui.label("Note for rejections:");
         ui.add(egui::TextEdit::singleline(&mut st.reject_note).hint_text("why (the agent reads this)").desired_width(220.0));
     });
@@ -872,8 +884,45 @@ pub fn drafts(st: &mut State, ui: &mut egui::Ui) {
                         }
                     }
                     ui.horizontal(|ui| {
+                        // ✓ and ✗ first, in a column down the list; decided drafts keep the space.
+                        let side = ui.spacing().interact_size.y;
+                        let square = |text: &str, colour: egui::Color32| egui::Button::new(egui::RichText::new(text).color(colour).strong()).min_size(egui::vec2(side, side));
+                        let (green, red, amber) = diff_colours(ui);
+                        match op.state.as_str() {
+                            "pending" => {
+                                if ui.add(square("✔", green)).on_hover_text("Accept").clicked() {
+                                    let s = user.clone();
+                                    let id = op.id;
+                                    let r = st.handle.call(move |e| e.accept(&s, Some(vec![id])));
+                                    st.result(r);
+                                }
+                            }
+                            "stale" | "blocked" => {
+                                ui.add_enabled(false, square("✔", green))
+                                    .on_disabled_hover_text(format!("Can't accept: {}. Reject it and ask the agent to redo it.", op.reason));
+                            }
+                            _ => {
+                                ui.add_space(side + ui.spacing().item_spacing.x);
+                            }
+                        }
+                        if live(&op.state) {
+                            if ui.add(square("✖", red)).on_hover_text("Reject, with the note above").clicked() {
+                                let s = user.clone();
+                                let id = op.id;
+                                let note = st.reject_note.clone();
+                                let r = st.handle.call(move |e| e.reject_with_note(&s, vec![id], &note));
+                                st.result(r);
+                            }
+                        } else {
+                            ui.add_space(side + ui.spacing().item_spacing.x);
+                        }
                         let mut checked = st.draft_selection.contains(&op.id);
-                        if ui.add_enabled(op.state == "pending", egui::Checkbox::without_text(&mut checked)).changed() {
+                        let check_tip = match st.draft_display {
+                            crate::app::DraftDisplay::Ghosted => "Checked: shown solid, and included in Accept checked",
+                            crate::app::DraftDisplay::Hidden => "Checked: shown ghosted, and included in Accept checked",
+                            crate::app::DraftDisplay::Solid => "Include in Accept checked",
+                        };
+                        if ui.add_enabled(op.state == "pending", egui::Checkbox::without_text(&mut checked)).on_hover_text(check_tip).changed() {
                             if checked {
                                 st.draft_selection.insert(op.id);
                             } else {
@@ -889,14 +938,23 @@ pub fn drafts(st: &mut State, ui: &mut egui::Ui) {
                         };
                         let title = if op.label.is_empty() { format!("{} op(s)", op.commands.len()) } else { op.label.clone() };
                         let t = &op.touched;
-                        let mut what = Vec::new();
-                        if !t.created.is_empty() { what.push(format!("+{}", t.created.len())); }
-                        if !t.modified.is_empty() { what.push(format!("~{}", t.modified.len())); }
-                        if !t.removed.is_empty() { what.push(format!("−{}", t.removed.len())); }
-                        let link = ui
-                            .add(egui::Label::new(egui::RichText::new(format!("#{} {} · {}", op.id, title, what.join(" "))).color(color)).sense(egui::Sense::click()))
+                        // Title on the left (cut short when the panel is narrow), +n ~n −n always shown on the right.
+                        let (link, _) = egui::Sides::new().shrink_left().truncate().show(
+                            ui,
+                            |ui| ui.add(egui::Label::new(egui::RichText::new(format!("#{} {}", op.id, title)).color(color)).sense(egui::Sense::click())),
+                            |ui| {
+                                for (n, sign, colour) in [(t.removed.len(), "−", red), (t.modified.len(), "~", amber), (t.created.len(), "+", green)] {
+                                    if n > 0 {
+                                        ui.label(egui::RichText::new(format!("{sign}{n}")).color(colour).strong());
+                                    }
+                                }
+                            },
+                        );
+                        let link = link
                             .on_hover_text(format!(
-                                "{} · turn {}\n{} added · {} changed · {} removed\n{}{}\nClick to select the parts it touches.",
+                                "#{} {}\n{} · turn {}\n{} added · {} changed · {} removed\n{}{}\nClick to select the parts it touches.",
+                                op.id,
+                                title,
                                 op.state,
                                 op.turn,
                                 t.created.len(),
@@ -911,25 +969,6 @@ pub fn drafts(st: &mut State, ui: &mut egui::Ui) {
                                 st.command(engine::Cmd::Select { ids });
                             }
                         }
-                        if op.state == "pending" {
-                            if ui.small_button("Accept").clicked() {
-                                let s = user.clone();
-                                let id = op.id;
-                                let r = st.handle.call(move |e| e.accept(&s, Some(vec![id])));
-                                st.result(r);
-                            }
-                        }
-                        if matches!(op.state.as_str(), "stale" | "blocked") {
-                            ui.add_enabled(false, egui::Button::new("Accept").small())
-                                .on_disabled_hover_text(format!("Can't accept: {}. Reject it and ask the agent to redo it.", op.reason));
-                        }
-                        if live(&op.state) && ui.small_button("Reject").on_hover_text("Reject with the note above").clicked() {
-                            let s = user.clone();
-                            let id = op.id;
-                            let note = st.reject_note.clone();
-                            let r = st.handle.call(move |e| e.reject_with_note(&s, vec![id], &note));
-                            st.result(r);
-                        }
                     });
                     if !op.reason.is_empty() && live(&op.state) {
                         ui.small(&op.reason);
@@ -939,6 +978,14 @@ pub fn drafts(st: &mut State, ui: &mut egui::Ui) {
                     }
                 }
             });
+    }
+}
+/// GitHub's diff colours (added, removed, changed) for the current theme.
+fn diff_colours(ui: &egui::Ui) -> (egui::Color32, egui::Color32, egui::Color32) {
+    if ui.visuals().dark_mode {
+        (egui::Color32::from_rgb(0x3f, 0xb9, 0x50), egui::Color32::from_rgb(0xf8, 0x51, 0x49), egui::Color32::from_rgb(0xd2, 0x99, 0x22))
+    } else {
+        (egui::Color32::from_rgb(0x1a, 0x7f, 0x37), egui::Color32::from_rgb(0xd1, 0x24, 0x2f), egui::Color32::from_rgb(0x9a, 0x67, 0x00))
     }
 }
 pub fn history(st: &mut State, ui: &mut egui::Ui) {

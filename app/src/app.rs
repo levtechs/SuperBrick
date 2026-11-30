@@ -10,6 +10,24 @@ use std::{
     sync::{Arc, mpsc},
     time::{Duration, Instant},
 };
+/// How the viewport shows agents' pending proposals.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DraftDisplay {
+    Ghosted,
+    Solid,
+    Hidden,
+}
+impl DraftDisplay {
+    /// How one draft is shown: a checked draft goes one step further than the panel's setting.
+    pub fn of(self, checked: bool) -> DraftDisplay {
+        match (self, checked) {
+            (DraftDisplay::Ghosted, true) => DraftDisplay::Solid,
+            (DraftDisplay::Hidden, true) => DraftDisplay::Ghosted,
+            (d, _) => d,
+        }
+    }
+}
+
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Tab {
@@ -88,6 +106,9 @@ pub struct State {
     pub used: Vec<(String, usize)>,
     pub used_revision: u64,
     pub draft_selection: BTreeSet<u64>,
+    /// How agents' proposals appear in the viewport; a checked draft is shown one step
+    /// more (hidden → ghosted, ghosted → solid).
+    pub draft_display: DraftDisplay,
     pub thumbs: HashMap<String, egui::TextureHandle>,
     pub thumb_pending: BTreeSet<String>,
     pub thumb_tx: mpsc::Sender<(String, String, i32)>,
@@ -763,6 +784,7 @@ impl App {
             instructions: Default::default(),
             studio: Default::default(),
             draft_selection: BTreeSet::new(),
+            draft_display: DraftDisplay::Ghosted,
             thumbs: HashMap::new(),
             thumb_pending: BTreeSet::new(),
             thumb_tx,
@@ -811,6 +833,7 @@ impl App {
         }
         for (enabled, tab) in [
             (args.instructions, Tab::Instructions),
+            (args.agents.is_some(), Tab::Drafts),
             (args.studio, Tab::Studio),
         ] {
             if enabled {
@@ -936,6 +959,7 @@ impl App {
                         }
                         for (enabled, tab) in [
                             (self.args.instructions, Tab::Instructions),
+                            (self.args.agents.is_some(), Tab::Drafts),
                             (self.args.studio, Tab::Studio),
                         ] {
                             if enabled {
@@ -945,6 +969,14 @@ impl App {
                             }
                         }
                         self.first_frame = false;
+                        if let Some(mode) = self.args.agents.as_deref() {
+                            self.st.draft_display = match mode {
+                                "solid" => DraftDisplay::Solid,
+                                "hidden" => DraftDisplay::Hidden,
+                                _ => DraftDisplay::Ghosted,
+                            };
+                            self.st.draft_selection.extend(self.args.check_drafts.iter().copied());
+                        }
                         if self.args.check {
                             self.args.check = false;
                             self.st.check();

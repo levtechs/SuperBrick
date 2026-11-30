@@ -37,6 +37,10 @@ pub struct Args {
     pub instructions: bool,
     pub studio: bool,
     pub check: bool,
+    /// Open the Agents tab showing proposals this way: ghosted, solid or hidden.
+    pub agents: Option<String>,
+    /// Draft ids to check in the Agents tab once the project has opened.
+    pub check_drafts: Vec<u64>,
 }
 
 fn parse_args() -> Args {
@@ -52,6 +56,8 @@ fn parse_args() -> Args {
         instructions: false,
         studio: false,
         check: false,
+        agents: None,
+        check_drafts: Vec::new(),
     };
     let mut it = std::env::args().skip(1);
     while let Some(s) = it.next() {
@@ -70,6 +76,13 @@ fn parse_args() -> Args {
             "--instructions" => a.instructions = true,
             "--studio" => a.studio = true,
             "--check" => a.check = true,
+            "--agents" => a.agents = it.next(),
+            "--check-drafts" => {
+                a.check_drafts = it
+                    .next()
+                    .map(|v| v.split(',').filter_map(|id| id.trim().trim_start_matches('#').parse().ok()).collect())
+                    .unwrap_or_default()
+            }
             "--size" => {
                 if let Some((w, h)) = it.next().as_deref().and_then(|v| v.split_once('x')) {
                     a.size = [w.parse().unwrap_or(1500.0), h.parse().unwrap_or(900.0)];

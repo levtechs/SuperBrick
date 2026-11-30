@@ -2,7 +2,7 @@
 use super::{Engine, Model, Result, Snapshot};
 use ldraw::{Document, FlatPart, Library};
 use std::{
-    collections::{BTreeSet, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     sync::Arc,
 };
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -14,6 +14,11 @@ pub enum GhostKind {
 pub struct Ghost {
     pub part: FlatPart,
     pub kind: GhostKind,
+    /// The draft that made this change (for several drafts of one user: the last one that
+    /// added the part, or the first one that took it away).
+    pub draft: u64,
+    /// For a part a draft takes away: its index in `model.flat(file)`, so a view can hide it.
+    pub base: Option<usize>,
 }
 impl Snapshot {
     pub fn presentation_revision(&self) -> u64 {
@@ -57,27 +62,46 @@ impl Snapshot {
             .map(|o| o.session.as_str())
             .collect();
         for session in sessions {
-            if let Ok(effective) = self.effective(lib.clone(), session) {
-                let flat = effective.flat(file);
-                let new_keys: HashSet<_> = flat.iter().map(key).collect();
-                ghosts.extend(
-                    flat.into_iter()
-                        .filter(|p| !keys.contains(&key(p)))
-                        .map(|part| Ghost {
-                            part,
-                            kind: GhostKind::Added,
-                        }),
-                );
-                ghosts.extend(
-                    base.iter()
-                        .filter(|p| !new_keys.contains(&key(p)))
-                        .cloned()
-                        .map(|part| Ghost {
-                            part,
-                            kind: GhostKind::Removed,
-                        }),
-                );
+            // Apply the user's drafts one at a time, noting which draft added or took away each
+            // part, so the view can show each draft on its own.
+            let mut e = self.fork(lib.clone());
+            let mut now = base.clone();
+            let mut added_by: HashMap<String, u64> = HashMap::new();
+            let mut removed_by: HashMap<String, u64> = HashMap::new();
+            let mut ok = true;
+            for op in self.drafts.iter().filter(|o| o.session == session && o.state == "pending") {
+                if e.apply_draft(op).is_err() {
+                    ok = false;
+                    break;
+                }
+                let next = e.model.flat(file);
+                let before: HashSet<_> = now.iter().map(key).collect();
+                let after: HashSet<_> = next.iter().map(key).collect();
+                for k in after.difference(&before) {
+                    added_by.insert(k.clone(), op.id);
+                }
+                for k in before.difference(&after) {
+                    removed_by.entry(k.clone()).or_insert(op.id);
+                }
+                now = next;
             }
+            if !ok {
+                continue;
+            }
+            let last = self.drafts.iter().rev().find(|o| o.session == session && o.state == "pending").map_or(0, |o| o.id);
+            let final_keys: HashSet<_> = now.iter().map(key).collect();
+            ghosts.extend(now.into_iter().filter(|p| !keys.contains(&key(p))).map(|part| Ghost {
+                draft: added_by.get(&key(&part)).copied().unwrap_or(last),
+                part,
+                kind: GhostKind::Added,
+                base: None,
+            }));
+            ghosts.extend(base.iter().enumerate().filter(|(_, p)| !final_keys.contains(&key(p))).map(|(n, part)| Ghost {
+                draft: removed_by.get(&key(part)).copied().unwrap_or(last),
+                part: part.clone(),
+                kind: GhostKind::Removed,
+                base: Some(n),
+            }));
         }
         for op in self
             .drafts
@@ -102,24 +126,18 @@ impl Snapshot {
                 if e.apply_draft(&preview).is_ok() {
                     let effective = e.model.flat(file);
                     let new_keys: HashSet<_> = effective.iter().map(key).collect();
-                    ghosts.extend(
-                        base.iter()
-                            .filter(|p| !new_keys.contains(&key(p)))
-                            .cloned()
-                            .map(|part| Ghost {
-                                part,
-                                kind: GhostKind::Stale,
-                            }),
-                    );
-                    ghosts.extend(
-                        effective
-                            .into_iter()
-                            .filter(|p| !keys.contains(&key(p)))
-                            .map(|part| Ghost {
-                                part,
-                                kind: GhostKind::Stale,
-                            }),
-                    );
+                    ghosts.extend(base.iter().enumerate().filter(|(_, p)| !new_keys.contains(&key(p))).map(|(n, part)| Ghost {
+                        part: part.clone(),
+                        kind: GhostKind::Stale,
+                        draft: op.id,
+                        base: Some(n),
+                    }));
+                    ghosts.extend(effective.into_iter().filter(|p| !keys.contains(&key(p))).map(|part| Ghost {
+                        part,
+                        kind: GhostKind::Stale,
+                        draft: op.id,
+                        base: None,
+                    }));
                 }
             }
         }
