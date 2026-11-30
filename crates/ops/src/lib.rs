@@ -10,6 +10,7 @@ pub mod cost;
 pub mod front;
 pub mod overlay;
 pub mod planner;
+pub mod recent;
 pub mod shots;
 mod tools;
 

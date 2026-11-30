@@ -126,6 +126,7 @@ fn dispatch(argv: &[String]) -> Result<i32, String> {
             Some(user) if crate::valid_user(user) => crate::create_project_as(&path, &title, import, user, library()?)?,
             Some(user) => return Err(format!("invalid user name {user:?}")),
         }
+        crate::recent::made_outside_the_app(&path);
         println!("{}", json!({"created": path, "title": title}));
         Ok(0)
     } else if positionals(argv).first() == Some(&"export") {
@@ -408,6 +409,7 @@ impl Server {
             }
             let title = key.file_stem().and_then(|s| s.to_str()).unwrap_or("model").to_string();
             crate::create_project_as(&key, &title, import, user, self.lib()?)?;
+            crate::recent::made_outside_the_app(&key);
         }
         let id = (user.to_string(), key.clone());
         if !lock(&self.sessions).contains_key(&id) {

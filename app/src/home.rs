@@ -17,6 +17,8 @@ pub enum Action {
     OpenPath(PathBuf),
     Recover,
     Back,
+    /// List the project under Recent (`true`) or move it to Unlisted.
+    SetListed(PathBuf, bool),
 }
 
 type Key = (PathBuf, u64);
@@ -24,6 +26,9 @@ type Key = (PathBuf, u64);
 #[derive(Default)]
 pub struct Home {
     recents: Vec<Recent>,
+    unlisted: Vec<Recent>,
+    /// Showing the Unlisted tab.
+    show_unlisted: bool,
     loaded: Option<Instant>,
     thumbs: HashMap<Key, egui::TextureHandle>,
     requested: HashSet<Key>,
@@ -35,12 +40,16 @@ impl Home {
     pub fn refresh(&mut self) {
         self.loaded = None;
     }
+    /// The cards of the tab on show.
     fn recents(&mut self) -> &[Recent] {
         if self.loaded.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
-            self.recents = prefs::recent_files();
+            // A file that is gone (a deleted copy, a cleared temp folder) is not worth a card.
+            let here = |l| prefs::files(l).into_iter().filter(|r| r.path.exists()).collect();
+            self.recents = here(prefs::List::Recent);
+            self.unlisted = here(prefs::List::Unlisted);
             self.loaded = Some(Instant::now());
         }
-        &self.recents
+        if self.show_unlisted { &self.unlisted } else { &self.recents }
     }
     fn poll(&mut self, ctx: &egui::Context, lib: &Arc<Library>) {
         if let Some(rx) = &self.rx {
@@ -64,8 +73,8 @@ impl Home {
             }
         }
         if self.rx.is_none() {
-            let want: Vec<Key> = self
-                .recents
+            let shown = if self.show_unlisted { &self.unlisted } else { &self.recents };
+            let want: Vec<Key> = shown
                 .iter()
                 .filter_map(|r| key(&r.path))
                 .filter(|k| !self.requested.contains(k))
@@ -224,10 +233,29 @@ pub fn ui(home: &mut Home, lib: &Arc<Library>, current: Option<String>, notice: 
                     });
                 }
                 ui.add_space(30.0);
-                ui.label(egui::RichText::new("Recent").size(18.0).strong());
+                ui.horizontal(|ui| {
+                    let tab = |ui: &mut egui::Ui, on: bool, text: String| {
+                        ui.selectable_label(on, egui::RichText::new(text).size(18.0).strong()).clicked()
+                    };
+                    if tab(ui, !home.show_unlisted, "Recent".into()) {
+                        home.show_unlisted = false;
+                    }
+                    let n = home.unlisted.len();
+                    if tab(ui, home.show_unlisted, if n > 0 { format!("Unlisted ({n})") } else { "Unlisted".into() }) {
+                        home.show_unlisted = true;
+                    }
+                    if home.show_unlisted {
+                        ui.label(egui::RichText::new("Projects made by agents or scripts, and copies. List one to keep it under Recent.").weak());
+                    }
+                });
                 ui.add_space(8.0);
                 if recents.is_empty() {
-                    ui.label(egui::RichText::new("Projects and models you open will show up here.").weak());
+                    let text = if home.show_unlisted {
+                        "Nothing unlisted."
+                    } else {
+                        "Projects and models you open will show up here."
+                    };
+                    ui.label(egui::RichText::new(text).weak());
                 }
                 let card = Vec2::new(236.0, 244.0);
                 ui.horizontal_wrapped(|ui| {
@@ -284,13 +312,26 @@ fn recent_card(ui: &mut egui::Ui, home: &mut Home, r: &Recent, size: Vec2) -> Op
     if resp.clicked() {
         action = Some(Action::OpenPath(r.path.clone()));
     }
+    if home.show_unlisted && ext == "sb" {
+        let at = Rect::from_min_size(Pos2::new(rect.max.x - 78.0, img.max.y + 12.0), Vec2::new(68.0, 24.0));
+        if ui.put(at, egui::Button::new("List ↑")).on_hover_text("Show this project under Recent").clicked() {
+            action = Some(Action::SetListed(r.path.clone(), true));
+        }
+    }
     resp.context_menu(|ui| {
         if ui.button("Show in Finder").clicked() {
             let _ = std::process::Command::new("open").arg("-R").arg(&r.path).spawn();
             ui.close();
         }
+        if ext == "sb" {
+            let (label, listed) = if home.show_unlisted { ("List under Recent", true) } else { ("Unlist from Recent", false) };
+            if ui.button(label).clicked() {
+                action = Some(Action::SetListed(r.path.clone(), listed));
+                ui.close();
+            }
+        }
         if ui.button("Remove from list").clicked() {
-            prefs::forget_recent(&r.path);
+            prefs::forget(&r.path);
             home.refresh();
             ui.close();
         }
@@ -307,7 +348,11 @@ impl State {
         if let Some(p) = rfd::FileDialog::new().add_filter("SuperBrick project", &["sb"]).set_file_name("my-project.sb").save_file() {
             let title = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
             match ops::create_project(&p, &title, None) {
-                Ok(()) => self.open(p, ctx),
+                Ok(()) => {
+                    // Made in the app: it belongs under Recent.
+                    let _ = crate::project::prefs::set_listed(&p, true);
+                    self.open(p, ctx)
+                }
                 Err(e) => self.message = e,
             }
         }

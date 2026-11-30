@@ -286,3 +286,20 @@ fn a_stale_copy_cannot_undo_a_decision_or_take_another_drafts_id() {
     let kept = a.draft(id).unwrap().unwrap();
     assert!(matches!(kept.commands[..], [engine::Cmd::Paint { color: 2, .. }]), "{:?}", kept.commands);
 }
+
+#[test]
+fn a_project_is_listed_only_where_it_was_listed_so_copies_are_not() {
+    let a = tmp("listed.sb");
+    let b = tmp("listed-copy.sb");
+    let mut s = Store::create(&a, "listed").unwrap();
+    assert!(!s.listed_here(&a), "a new project is unlisted until the app lists it");
+    s.set_listed(Some(&a)).unwrap();
+    assert!(s.listed_here(&a));
+    drop(s);
+    std::fs::copy(&a, &b).unwrap();
+    assert!(Store::open(&b).unwrap().listed_here(&a));
+    assert!(!Store::open(&b).unwrap().listed_here(&b), "a copy elsewhere is unlisted");
+    let mut s = Store::open(&a).unwrap();
+    s.set_listed(None).unwrap();
+    assert!(!s.listed_here(&a));
+}

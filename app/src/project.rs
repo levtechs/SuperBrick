@@ -11,7 +11,9 @@ use engine::{
     drafts::{Draft, Touched},
     Id, Model,
 };
-use serde_json::{json, Value};
+use serde_json::Value;
+#[cfg(test)]
+use serde_json::json;
 use store::{
     checkpoint::{Burst, Due, Edit},
     Commit, Store,
@@ -64,6 +66,9 @@ pub struct Opened {
     /// The engine with the drafts replayed and checked, built off the UI thread: with hundreds
     /// of drafts this takes seconds, and the window must not freeze meanwhile.
     pub prepared: Option<Box<engine::Engine>>,
+    /// Not listed under Recent: the app did not make it here (an agent or script did, or it
+    /// is a copy) and nobody listed it since.
+    pub unlisted: bool,
 }
 
 impl Opened {
@@ -91,7 +96,8 @@ pub fn load(path: &Path) -> Result<Opened, String> {
         .unwrap_or_default()
         .into_iter()
         .collect();
-    Ok(Opened { path: path.to_path_buf(), model, drafts, prefs, prepared: None })
+    let unlisted = !store.listed_here(path);
+    Ok(Opened { path: path.to_path_buf(), model, drafts, prefs, prepared: None, unlisted })
 }
 
 pub struct Link {
@@ -395,61 +401,12 @@ impl Worker {
     }
 }
 
-/// Window preferences that outlive the window, for plain LDraw files too.
+/// Window preferences that outlive the window, for plain LDraw files too. The start page's
+/// lists live in the same file and are shared with the command line (`ops::recent`).
 pub mod prefs {
-    use super::*;
-    pub fn path() -> PathBuf {
-        crate::autosave::directory().parent().map(Path::to_path_buf).unwrap_or_default().join("prefs.json")
-    }
-    pub fn load() -> Value {
-        std::fs::read(path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_else(|| json!({}))
-    }
-    /// A model file opened recently (newest first in the list).
-    #[derive(Clone, Debug)]
-    pub struct Recent {
-        pub path: PathBuf,
-        pub opened: u64,
-    }
+    pub use ops::recent::{files, forget, load, save, set_listed, touch, List, Recent};
     pub fn recent_files() -> Vec<Recent> {
-        load()["recent_files"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|r| Some(Recent { path: PathBuf::from(r["path"].as_str()?), opened: r["opened"].as_u64().unwrap_or(0) }))
-            .collect()
-    }
-    fn store_recent(list: &[Recent]) {
-        let mut all = load();
-        all["recent_files"] = Value::Array(list.iter().map(|r| json!({"path": r.path, "opened": r.opened})).collect());
-        save(&all);
-    }
-    /// Put `path` at the top of the recent list (recovery copies are not remembered).
-    pub fn touch_recent(path: &Path) {
-        let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        if std::fs::canonicalize(crate::autosave::directory()).is_ok_and(|d| path.starts_with(d)) {
-            return;
-        }
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        let mut list = recent_files();
-        list.retain(|r| r.path != path);
-        list.insert(0, Recent { path, opened: now });
-        list.truncate(24);
-        store_recent(&list);
-    }
-    pub fn forget_recent(path: &Path) {
-        let mut list = recent_files();
-        list.retain(|r| r.path != path);
-        store_recent(&list);
-    }
-    pub fn save(v: &Value) {
-        let p = path();
-        if let Some(dir) = p.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let tmp = p.with_extension("json.tmp");
-        if std::fs::write(&tmp, serde_json::to_vec_pretty(v).unwrap_or_default()).is_ok() {
-            let _ = std::fs::rename(tmp, p);
-        }
+        files(List::Recent)
     }
 }
 

@@ -7,15 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 pub fn directory() -> PathBuf {
-    ldraw::app_env("RECOVERY_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            let support = PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
-                .join("Library/Application Support");
-            let old = support.join("cad/recovery");
-            let new = support.join("SuperBrick/recovery");
-            if !new.exists() && old.exists() { old } else { new }
-        })
+    ops::recent::recovery_dir()
 }
 type Job = (PathBuf, Vec<u8>, serde_json::Value);
 pub struct Recovery {

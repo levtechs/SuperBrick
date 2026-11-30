@@ -100,6 +100,8 @@ pub struct State {
     /// Subbuilds already turned flat (or left as they were) since the project opened, so an
     /// undo of that turn sticks when the subbuild is opened again.
     pub flattened: std::collections::HashSet<String>,
+    /// The open project is listed under Recent (`None`: a plain LDraw file or nothing open).
+    pub listed: Option<bool>,
     /// The open `.sb` project, if any.
     pub link: Option<crate::project::Link>,
     /// Preferences as last written, to notice changes.
@@ -445,7 +447,9 @@ impl State {
                 }
                 let name = self.snapshot.model.path.as_deref().and_then(Path::file_name).map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "untitled".into());
                 match store::Store::create_with(&path, &self.snapshot.model, crate::project::AUTHOR, &format!("created from {name}")) {
-                    Ok(_) => {
+                    Ok(mut made) => {
+                        // Made in the app: it belongs under Recent.
+                        let _ = made.set_listed(Some(&path));
                         // Reopen as a project so the window follows the new file.
                         self.handle.call(|e| {
                             e.saved_revision = e.revision;
@@ -826,6 +830,8 @@ impl App {
                 ctx.request_repaint();
             }
         });
+        // Projects already under Recent stay listed now that listing is stored in the project.
+        ops::recent::migrate();
         let prefs = crate::project::prefs::load();
         let start_color = prefs["color"].as_i64().map(|c| c as i32).unwrap_or(4);
         let start_recent: Vec<String> = serde_json::from_value(prefs["recent"].clone()).unwrap_or_default();
@@ -869,6 +875,7 @@ impl App {
             draft_checked: 0,
             draft_check_seen: (0, Instant::now()),
             flattened: Default::default(),
+            listed: None,
             link: None,
             saved_prefs: serde_json::json!({"color": start_color, "recent": start_recent}),
             pending_open: None,
@@ -994,6 +1001,13 @@ impl App {
                             Loaded::Ldr(_, p) => p.clone(),
                             Loaded::Project(o) => o.path.clone(),
                         };
+                        // Recent holds what the app made (or the user listed); everything else goes
+                        // under Unlisted. Scripted runs (benchmarks, window shots) touch neither.
+                        let listed = match &loaded {
+                            Loaded::Project(o) => Some(!o.unlisted),
+                            Loaded::Ldr(..) => None,
+                        };
+                        let scripted = self.args.bench.is_some() || self.args.window_shot.is_some();
                         let result = match loaded {
                             Loaded::Ldr(doc, path) => self.st.handle.call(move |e| {
                                 let rev = e.revision + 1;
@@ -1008,7 +1022,11 @@ impl App {
                             Loaded::Project(o) => self.st.attach_project(*o, ctx),
                         };
                         if result.is_ok() {
-                            crate::project::prefs::touch_recent(&opened_path);
+                            use crate::project::prefs::{touch, List};
+                            self.st.listed = listed;
+                            if !scripted {
+                                touch(&opened_path, if listed == Some(false) { List::Unlisted } else { List::Recent });
+                            }
                             self.st.home_ui.refresh();
                             self.st.home = false;
                         }
@@ -1199,6 +1217,24 @@ impl App {
                 if ui.button("Export LDraw…").clicked() {
                     ui.close();
                     self.st.export_ldraw();
+                }
+                if let (Some(listed), Some(path)) = (self.st.listed, self.st.snapshot.model.path.clone()) {
+                    let (label, tip) = if listed {
+                        ("Unlist from Recent", "Move this project to the start page's Unlisted tab")
+                    } else {
+                        ("List under Recent", "Show this project under Recent on the start page (made by an agent, a script, or a copy)")
+                    };
+                    if ui.button(label).on_hover_text(tip).clicked() {
+                        ui.close();
+                        match crate::project::prefs::set_listed(&path, !listed) {
+                            Ok(()) => {
+                                self.st.listed = Some(!listed);
+                                self.st.home_ui.refresh();
+                                self.st.message = if listed { "Moved to Unlisted".into() } else { "Listed under Recent".into() };
+                            }
+                            Err(e) => self.st.message = format!("Could not change the listing: {e}"),
+                        }
+                    }
                 }
                 if ui.button("Install Python components…").on_hover_text("Needed by Connect, Hinge, instructions and studio renders").clicked() {
                     ui.close();
@@ -1607,6 +1643,19 @@ impl eframe::App for App {
                 Some(crate::home::Action::OpenPath(p)) => self.st.open(p, &ctx),
                 Some(crate::home::Action::Recover) => self.st.recover_dialog(&ctx),
                 Some(crate::home::Action::Back) => self.st.home = false,
+                Some(crate::home::Action::SetListed(p, listed)) => {
+                    match crate::project::prefs::set_listed(&p, listed) {
+                        Ok(()) => {
+                            let open_here = self.st.snapshot.model.path.as_deref().and_then(|o| std::fs::canonicalize(o).ok())
+                                == std::fs::canonicalize(&p).ok();
+                            if open_here && self.st.listed.is_some() {
+                                self.st.listed = Some(listed);
+                            }
+                        }
+                        Err(e) => self.st.message = format!("Could not change the listing: {e}"),
+                    }
+                    self.st.home_ui.refresh();
+                }
                 None => {}
             }
         } else {

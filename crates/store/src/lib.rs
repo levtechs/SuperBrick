@@ -289,6 +289,23 @@ impl Store {
             .optional()
             .map_err(sql)
     }
+    /// The app shows a project under Recent only at the path where the app made it, or where
+    /// the user listed it. Projects made by scripts and agents, and copies, are unlisted.
+    pub fn listed_here(&self, path: &Path) -> bool {
+        let here = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        self.meta("listed_at").ok().flatten().is_some_and(|p| Path::new(&p) == here)
+    }
+    /// List the project at `path` (`Some`) or unlist it (`None`).
+    pub fn set_listed(&mut self, path: Option<&Path>) -> Result<()> {
+        let at = path.map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()).to_string_lossy().into_owned());
+        self.write(|tx| {
+            match &at {
+                Some(at) => tx.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('listed_at',?1)", [at])?,
+                None => tx.execute("DELETE FROM meta WHERE key='listed_at'", [])?,
+            };
+            Ok(())
+        })
+    }
     fn bump(tx: &rusqlite::Transaction, key: &str, n: u64, default: u64) -> rusqlite::Result<u64> {
         let cur: Option<String> = tx
             .query_row("SELECT value FROM meta WHERE key=?1", [key], |r| r.get(0))
