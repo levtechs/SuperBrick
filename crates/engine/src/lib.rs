@@ -1410,9 +1410,8 @@ impl Engine {
         Ok(sub)
     }
     fn apply_connector(&mut self, file: usize, ids: &[Id], request: Value) -> Result<Value> {
-        if file != self.model.doc.main_index().unwrap_or(0) {
-            return Err("Mechanical tools currently edit the main model only; shared-subbuild instance constraints are not yet supported".into());
-        }
+        // Any model file: the request works in that file's own frame, and `validate_changes`
+        // then checks every place the subbuild is used.
         let referenced: BTreeSet<_> = ids.iter().copied().collect();
         if self
             .model

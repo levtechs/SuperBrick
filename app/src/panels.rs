@@ -470,7 +470,9 @@ fn part_name(st: &State, id: &str) -> String {
 }
 
 fn colour_picker(st: &mut State, ui: &mut egui::Ui) {
-    let menu = ui.menu_button("       ▾", |ui| {
+    // Clicks inside (the sort switch, scrolling) keep it open; a swatch or a click outside closes it.
+    let config = egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+    let (response, _) = egui::containers::menu::MenuButton::new("       ▾").config(config).ui(ui, |ui| {
         ui.label("Part colour");
         if ui.selectable_label(st.all_colors, "∅  No colour · show all colours")
             .on_hover_text("No manufactured-colour restriction. Each part uses an available colour where known, otherwise neutral grey. Printed/fixed colours are preserved.")
@@ -492,7 +494,7 @@ fn colour_picker(st: &mut State, ui: &mut egui::Ui) {
     });
     let rgba = st.lib.colors.display_rgba(ldraw::Color(st.color));
     let swatch = egui::Rect::from_min_size(
-        menu.response.rect.min + egui::vec2(5.0, 4.0),
+        response.rect.min + egui::vec2(5.0, 4.0),
         egui::vec2(20.0, 14.0),
     );
     if st.all_colors {
@@ -508,7 +510,7 @@ fn colour_picker(st: &mut State, ui: &mut egui::Ui) {
     } else {
         paint_swatch(ui, swatch, [rgba[0], rgba[1], rgba[2]], rgba[3], false);
     }
-    menu.response.on_hover_text(if st.all_colors {
+    response.on_hover_text(if st.all_colors {
         "No colour · all manufactured colours and unknown-colour parts".into()
     } else {
         st.lib

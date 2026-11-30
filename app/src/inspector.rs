@@ -434,7 +434,7 @@ fn edit(st: &mut State, ui: &mut egui::Ui, parts: &[&Part]) {
             .on_hover_text("Choose a colour for the selection")
             .on_disabled_hover_text("Unlock to paint");
         let uniform = parts.iter().all(|p| p.color == parts[0].color).then_some(parts[0].color);
-        egui::Popup::menu(&paint).show(|ui| {
+        egui::Popup::menu(&paint).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
             ui.label(RichText::new("Paint selection").strong());
             if let Some(color) = colour_grid(st, ui, "inspector-paint-swatches", uniform) {
                 st.command(Cmd::Paint { ids: ids.clone(), color });

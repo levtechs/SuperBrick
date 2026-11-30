@@ -602,3 +602,41 @@ fn ball_connect_keeps_the_moving_piece_turned_as_it_is() {
             .any(|j| matches!(j.motion, engine::joints::Motion::Ball { .. }))
     );
 }
+
+#[test]
+fn connect_works_inside_a_subbuild_and_leaves_the_copy_where_it_is() {
+    // The C tool in the subbuild editor: the request is made in the subbuild's own frame, so a
+    // copy turned and moved in the main model must not matter.
+    let text = "0 FILE main.ldr\n1 16 200 0 0 0 0 1 0 1 0 -1 0 0 sub.ldr\n0 FILE sub.ldr\n\
+                1 4 0 0 0 1 0 0 0 1 0 0 0 1 57909.dat\n1 1 160 -30 40 1 0 0 0 1 0 0 0 1 92013.dat\n";
+    let doc = ldraw::Document::parse(text.as_bytes(), "main.mpd");
+    let mut e = Engine::new(Arc::new(ldraw::Library::open_default().unwrap()), doc, None);
+    let sub = e.model.doc.file_index("sub.ldr").unwrap();
+    let id = |name: &str| e.model.parts.values().find(|p| p.name.eq_ignore_ascii_case(name)).unwrap().id;
+    let (ball_part, socket_part, copy) = (id("57909.dat"), id("92013.dat"), id("sub.ldr"));
+    let copy_before = (e.model.parts[&copy].pos, e.model.parts[&copy].rot);
+    let a: connectors::Analysis = serde_json::from_value(
+        connectors::request(&e.model, sub, serde_json::json!({"action":"endpoints"})).unwrap(),
+    )
+    .unwrap();
+    let socket = a.connectors.iter().find(|c| c.part == socket_part && c.label == "ball socket").unwrap();
+    let ball = a.connectors.iter().find(|c| c.part == ball_part && c.label == "ball").unwrap();
+    e.execute(Cmd::Connect {
+        ids: vec![ball_part, socket_part],
+        file: sub,
+        source: socket.endpoint(),
+        target: ball.endpoint(),
+        pose: 0,
+    })
+    .unwrap();
+    assert_ne!(e.model.parts[&socket_part].pos, DVec3::new(160.0, -30.0, 40.0), "the socket moved");
+    assert_eq!((e.model.parts[&copy].pos, e.model.parts[&copy].rot), copy_before);
+    assert!(
+        connectors::analyze(&e.model, sub)
+            .unwrap()
+            .graph
+            .joints
+            .iter()
+            .any(|j| matches!(j.motion, engine::joints::Motion::Ball { .. }))
+    );
+}
