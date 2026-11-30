@@ -310,16 +310,16 @@ impl State {
     /// Opening a subbuild whose pieces mostly sit at an angle turns it so they sit square to
     /// the axes, studs up, for editing; its instances turn back, so the model looks the same.
     pub fn flatten_subbuild(&mut self, file: usize) {
-        let Some(name) = self.snapshot.model.doc.files.get(file).map(|f| f.name.to_lowercase()) else {
-            return;
-        };
-        if !self.flattened.insert(name) {
+        // Ask the engine, not the window's snapshot: right after Make subbuild the snapshot can be
+        // a frame behind and not hold the new subbuild's pieces yet.
+        let found = self.handle.call(move |e| {
+            Ok(e.model.doc.files.get(file).map(|f| (f.name.clone(), e.model.flat_frame(file))))
+        });
+        let Ok(Some((name, frame))) = found else { return };
+        if !self.flattened.insert(name.to_lowercase()) {
             return;
         }
-        let Some((rot, offset)) = self.snapshot.model.flat_frame(file) else {
-            return;
-        };
-        let name = self.snapshot.model.doc.files[file].name.clone();
+        let Some((rot, offset)) = frame else { return };
         match self.handle.command(Cmd::ReframeSubbuild { file, rot, offset }) {
             Ok(_) => self.message = format!("Turned {name} so its pieces sit flat for editing; the model looks the same (undo to keep the old angle)"),
             Err(e) => self.message = format!("Could not turn {name} flat: {e}"),

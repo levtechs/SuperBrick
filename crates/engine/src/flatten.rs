@@ -68,8 +68,8 @@ fn median(mut v: Vec<f64>) -> f64 {
 }
 
 impl Model {
-    /// The turn and shift that put most of a subbuild's pieces square to the axes with their
-    /// studs up, as `(rot, offset)` for [`Cmd::ReframeSubbuild`](crate::Cmd::ReframeSubbuild).
+    /// The turn and shift that put most of a subbuild's pieces square to the axes, standing as a
+    /// copy of it stands in the model (or studs up when it is not placed anywhere), as `(rot, offset)` for [`Cmd::ReframeSubbuild`](crate::Cmd::ReframeSubbuild).
     /// None for the main model, or when most pieces already sit square.
     pub fn flat_frame(&self, file: usize) -> Option<(DMat3, DVec3)> {
         let f = self.doc.files.get(file)?;
@@ -90,7 +90,19 @@ impl Model {
         if square(r) || members.len() <= aligned {
             return None;
         }
-        // The way most of the group's studs point (local -y of each piece), in the group's frame.
+        let trace = |m: &DMat3| m.x_axis.x + m.y_axis.y + m.z_axis.z;
+        // Where the subbuild stands in the model, keep it standing that way and only take the
+        // tilt out: of the square turns, the one closest to how a copy is turned in the model.
+        // (Going by studs instead lays a SNOT-built head on its back.)
+        if let Some(world) = self.world_turn(file) {
+            let rot = cube_turns()
+                .into_iter()
+                .map(|t| t * r.transpose())
+                .max_by(|a, b| trace(&(*a * world.transpose())).total_cmp(&trace(&(*b * world.transpose()))))?;
+            return Some((rot, self.grid_offset(&parts, r, rot)));
+        }
+        // Not placed anywhere: turn the way most of the group's studs point (local -y of each
+        // piece), in the group's frame, to point up.
         let mut ups: Vec<(DVec3, usize)> = Vec::new();
         for m in members {
             let up = nearest_axis(r.transpose() * *m * DVec3::NEG_Y);
@@ -106,22 +118,38 @@ impl Model {
             .into_iter()
             .filter(|t| (*t * up).distance(DVec3::NEG_Y) < 1e-6)
             .map(|t| t * r.transpose())
-            .max_by(|a, b| {
-                let tr = |m: &DMat3| m.x_axis.x + m.y_axis.y + m.z_axis.z;
-                tr(a).total_cmp(&tr(b))
-            })?;
-        // Shift the group onto the brick grid: origins on 10 LDU across, 8 LDU (a plate) up.
+            .max_by(|a, b| trace(a).total_cmp(&trace(b)))?;
+        Some((rot, self.grid_offset(&parts, r, rot)))
+    }
+
+    /// How a copy of `file` is turned in the main model, through any subbuilds it sits in.
+    fn world_turn(&self, file: usize) -> Option<DMat3> {
+        let main = self.doc.main_index()?;
+        let (mut at, mut turn) = (file, DMat3::IDENTITY);
+        for _ in 0..16 {
+            if at == main {
+                return Some(turn);
+            }
+            let copy = self.parts.values().filter(|p| self.doc.file_index(&p.name) == Some(at)).min_by_key(|p| p.id)?;
+            turn = copy.rot * turn;
+            at = copy.file;
+        }
+        None
+    }
+
+    /// Shift that puts the group's origins on the brick grid once turned by `rot`:
+    /// 10 LDU across, 8 LDU (a plate) up.
+    fn grid_offset(&self, parts: &[&crate::Part], r: &DMat3, rot: DMat3) -> DVec3 {
         let turned: Vec<DVec3> = parts
             .iter()
             .filter(|p| square(&(r.transpose() * p.rot)))
             .map(|p| rot * p.pos)
             .collect();
-        let offset = -DVec3::new(
+        -DVec3::new(
             median(turned.iter().map(|p| wrap(p.x, 10.0)).collect()),
             median(turned.iter().map(|p| wrap(p.y, 8.0)).collect()),
             median(turned.iter().map(|p| wrap(p.z, 10.0)).collect()),
-        );
-        Some((rot, offset))
+        )
     }
 }
 

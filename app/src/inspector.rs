@@ -45,6 +45,7 @@ pub fn show(st: &mut State, ui: &mut egui::Ui) {
         section(ui, "Subbuild");
         subbuild(st, ui, &parts);
     }
+    hierarchy(st, ui, &ids);
     hinges(st, ui);
     ui.add_space(6.0);
     ui.separator();
@@ -580,6 +581,167 @@ fn instance_section(st: &mut State, ui: &mut egui::Ui, id: engine::Id, file: usi
     });
 }
 
+// ---------------------------------------------------------------- subbuild tree
+
+/// One subbuild at one level of the tree: every copy of it side by side at that level.
+#[derive(Clone, Debug)]
+struct Node {
+    file: usize,
+    name: String,
+    /// The copies' part ids; only top-level copies can be selected from here.
+    ids: Vec<u64>,
+    /// Pieces in one copy, all the way down.
+    pieces: usize,
+    /// Pieces of its own that are not subbuilds.
+    loose: usize,
+    children: Vec<Node>,
+}
+
+/// Subbuilds among `parts`, each with the subbuilds inside it, grouped by subbuild.
+fn subbuild_tree(model: &engine::Model, parts: &[&Part], depth: usize, path: &mut Vec<usize>) -> Vec<Node> {
+    let doc = &model.doc;
+    let mut groups: BTreeMap<usize, Vec<u64>> = BTreeMap::new();
+    for p in parts {
+        if let Some(f) = doc.file_index(&p.name).filter(|f| Some(*f) != doc.main_index()) {
+            groups.entry(f).or_default().push(p.id);
+        }
+    }
+    let mut nodes: Vec<Node> = groups
+        .into_iter()
+        .map(|(file, ids)| {
+            let inside: Vec<&Part> = model.parts.values().filter(|p| p.file == file).collect();
+            // A file that (wrongly) contains itself is listed once, not forever.
+            let children = if depth < 16 && !path.contains(&file) {
+                path.push(file);
+                let c = subbuild_tree(model, &inside, depth + 1, path);
+                path.pop();
+                c
+            } else {
+                Vec::new()
+            };
+            let nested: usize = children.iter().map(|c| c.ids.len()).sum();
+            Node {
+                file,
+                name: stem(&doc.files[file].name).to_string(),
+                ids,
+                pieces: model.flat(file).len(),
+                loose: inside.len() - nested,
+                children,
+            }
+        })
+        .collect();
+    nodes.sort_by_key(|n| n.name.to_lowercase());
+    nodes
+}
+
+/// The subbuilds among the selection, or in the open model or subbuild when nothing is selected.
+fn hierarchy(st: &mut State, ui: &mut egui::Ui, selected: &[u64]) {
+    let Some(file) = st.views.get(st.active).map(|v| v.file) else { return };
+    let mut key: Vec<u64> = selected.to_vec();
+    key.sort_unstable();
+    let snapshot = st.snapshot.clone();
+    let (roots, loose) = cached(st, ui, ("subbuild-tree", file, key), || {
+        let parts: Vec<&Part> = if selected.is_empty() {
+            snapshot.model.parts.values().filter(|p| p.file == file).collect()
+        } else {
+            selected.iter().filter_map(|id| snapshot.model.parts.get(id)).collect()
+        };
+        let roots = subbuild_tree(&snapshot.model, &parts, 0, &mut Vec::new());
+        let copies: usize = roots.iter().map(|n| n.ids.len()).sum();
+        (roots, parts.len() - copies)
+    });
+    if roots.is_empty() {
+        return;
+    }
+    section(ui, if selected.is_empty() { "Subbuilds in this model" } else { "Subbuilds in the selection" });
+    let mut action = None;
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = 1.0;
+        for n in &roots {
+            tree_row(ui, n, true, selected, &mut action);
+        }
+        if loose > 0 {
+            let what = if selected.is_empty() { "here" } else { "selected" };
+            ui.label(RichText::new(format!("+ {} {what} that aren't in a subbuild", plural(loose, "loose piece"))).small().weak());
+        }
+    });
+    match action {
+        Some(TreeAction::Select(ids)) => st.command(Cmd::Select { ids }),
+        Some(TreeAction::Open(file)) => st.views[st.active].open_submodel = Some(file),
+        None => {}
+    }
+}
+
+enum TreeAction {
+    Select(Vec<u64>),
+    Open(usize),
+}
+
+fn tree_row(ui: &mut egui::Ui, n: &Node, top: bool, selected: &[u64], action: &mut Option<TreeAction>) {
+    let id = ui.make_persistent_id(("subbuild-tree", n.file, top, &n.ids));
+    let header = |ui: &mut egui::Ui, action: &mut Option<TreeAction>| {
+        let all = top && n.ids.iter().all(|i| selected.contains(i));
+        let mut text = RichText::new(&n.name);
+        if all && !selected.is_empty() {
+            text = text.strong();
+        }
+        let label = ui.add(egui::Label::new(text).truncate().sense(if top { Sense::click() } else { Sense::hover() }));
+        let copies = if n.ids.len() > 1 { format!("×{} · ", n.ids.len()) } else { String::new() };
+        ui.label(RichText::new(format!("{copies}{}", plural(n.pieces, "piece"))).small().weak());
+        let ids: Vec<String> = n.ids.iter().take(8).map(|i| format!("#{i}")).collect();
+        let more = if n.ids.len() > 8 { " …" } else { "" };
+        let inside = if n.children.is_empty() {
+            String::new()
+        } else {
+            format!("\n{} loose inside, plus {}", n.loose, plural(n.children.len(), "kind of subbuild"))
+        };
+        let hover = if top {
+            format!("{}{more}{inside}\nClick to select · Ctrl/Cmd-click to add or remove", ids.join(", "))
+        } else {
+            format!("Inside its parent: {}{inside}", plural(n.ids.len(), "copy"))
+        };
+        let label = label.on_hover_text(hover);
+        if top && label.clicked() {
+            let group = n.ids.clone();
+            *action = Some(TreeAction::Select(if ui.input(|i| i.modifiers.command || i.modifiers.shift) {
+                let mut ids: BTreeSet<u64> = selected.iter().copied().collect();
+                if group.iter().all(|i| ids.contains(i)) {
+                    for i in &group {
+                        ids.remove(i);
+                    }
+                } else {
+                    ids.extend(&group);
+                }
+                ids.into_iter().collect()
+            } else {
+                group
+            }));
+        }
+        if ui
+            .small_button("✏")
+            .on_hover_text(format!("Open {} in its own view", n.name))
+            .clicked()
+        {
+            *action = Some(TreeAction::Open(n.file));
+        }
+    };
+    if n.children.is_empty() {
+        ui.horizontal(|ui| {
+            // Line up with rows that have an open/close arrow.
+            ui.add_space(ui.spacing().indent);
+            header(ui, action);
+        });
+    } else {
+        egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, top)
+            .show_header(ui, |ui| header(ui, action))
+            .body(|ui| {
+                for c in &n.children {
+                    tree_row(ui, c, false, selected, action);
+                }
+            });
+    }
+}
+
 /// `None` = ready; `Some(None)` = nothing to do (unchanged); `Some(Some(why))` = refused.
 fn rename_problem(st: &State, file: usize, current: &str, name: &str) -> Option<Option<&'static str>> {
     let name = name.trim();
@@ -590,7 +752,8 @@ fn rename_problem(st: &State, file: usize, current: &str, name: &str) -> Option<
     if full == current {
         return Some(None);
     }
-    if st.snapshot.model.doc.file_index(&full).is_some_and(|other| other != file) {
+    let model = &st.snapshot.model;
+    if model.doc.file_index(&full).is_some_and(|other| other != file) && model.subbuild_name_taken(&full) {
         return Some(Some("Another subbuild already has this name"));
     }
     None
@@ -598,11 +761,11 @@ fn rename_problem(st: &State, file: usize, current: &str, name: &str) -> Option<
 
 /// Plain parts (or several instances): group them into a new subbuild.
 fn make_section(st: &mut State, ui: &mut egui::Ui, parts: &[&Part]) {
-    let doc = &st.snapshot.model.doc;
-    if is_default_name(&st.sub_name) && doc.file_index(&with_ldr(st.sub_name.trim())).is_some() {
+    let model = &st.snapshot.model;
+    if is_default_name(&st.sub_name) && model.subbuild_name_taken(&with_ldr(st.sub_name.trim())) {
         st.sub_name = (2..)
             .map(|n| format!("subbuild-{n}"))
-            .find(|n| doc.file_index(&with_ldr(n)).is_none())
+            .find(|n| !model.subbuild_name_taken(&with_ldr(n)))
             .unwrap_or_default();
     }
     let problem = if parts.iter().any(|p| p.file != parts[0].file) {
@@ -611,7 +774,7 @@ fn make_section(st: &mut State, ui: &mut egui::Ui, parts: &[&Part]) {
         Some("The selection spans several build steps; a subbuild must come from one step")
     } else if let Some(why) = name_problem(st.sub_name.trim()) {
         Some(why)
-    } else if doc.file_index(&with_ldr(st.sub_name.trim())).is_some() {
+    } else if model.subbuild_name_taken(&with_ldr(st.sub_name.trim())) {
         Some("A subbuild with this name already exists")
     } else {
         None
@@ -1022,6 +1185,36 @@ fn size_text(size: DVec3) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_subbuild_tree_groups_copies_and_nests_what_is_inside() {
+        let mpd = "0 FILE main.ldr\n\
+            1 16 0 0 0 1 0 0 0 1 0 0 0 1 car.ldr\n\
+            1 16 200 0 0 1 0 0 0 1 0 0 0 1 car.ldr\n\
+            1 4 400 0 0 1 0 0 0 1 0 0 0 1 3001.dat\n\
+            0 FILE car.ldr\n\
+            1 4 0 0 0 1 0 0 0 1 0 0 0 1 3001.dat\n\
+            1 16 -40 0 0 1 0 0 0 1 0 0 0 1 wheel.ldr\n\
+            1 16 40 0 0 1 0 0 0 1 0 0 0 1 wheel.ldr\n\
+            0 FILE wheel.ldr\n\
+            1 0 0 0 0 1 0 0 0 1 0 0 0 1 3003.dat\n\
+            1 0 0 -24 0 1 0 0 0 1 0 0 0 1 3003.dat\n";
+        let lib = std::sync::Arc::new(ldraw::Library::open_default().unwrap());
+        let e = engine::Engine::new(lib, ldraw::Document::parse(mpd.as_bytes(), "t.mpd"), None);
+        let m = &e.model;
+        let main: Vec<&Part> = m.parts.values().filter(|p| p.file == 0).collect();
+        let tree = subbuild_tree(m, &main, 0, &mut Vec::new());
+        assert_eq!(tree.len(), 1, "both cars are one row");
+        let car = &tree[0];
+        assert_eq!((car.name.as_str(), car.ids.len(), car.pieces, car.loose), ("car", 2, 5, 1));
+        assert_eq!(car.children.len(), 1);
+        let wheel = &car.children[0];
+        assert_eq!((wheel.name.as_str(), wheel.ids.len(), wheel.pieces, wheel.loose), ("wheel", 2, 2, 2));
+        assert!(wheel.children.is_empty());
+        // Only the selection counts when something is selected.
+        let one: Vec<&Part> = main.iter().copied().filter(|p| p.pos.x == 200.0).collect();
+        assert_eq!(subbuild_tree(m, &one, 0, &mut Vec::new())[0].ids.len(), 1);
+    }
 
     #[test]
     fn sizes_read_in_studs_and_bricks_or_plates() {

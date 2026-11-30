@@ -393,6 +393,21 @@ pub struct Model {
     pub path: Option<PathBuf>,
 }
 impl Model {
+    /// The subbuild file called `name` when it is a leftover: no pieces in it and no copy of it
+    /// anywhere, as after its last copy was dissolved. Files are never deleted (drafts name
+    /// them by number), so such a name is free to use again.
+    pub fn leftover_subbuild(&self, name: &str) -> Option<usize> {
+        let file = self.doc.file_index(name)?;
+        let used = Some(file) == self.doc.main_index()
+            || self.parts.values().any(|p| p.file == file || self.doc.file_index(&p.name) == Some(file));
+        (!used).then_some(file)
+    }
+
+    /// Whether a subbuild called `name` exists and is still in use (see [`Self::leftover_subbuild`]).
+    pub fn subbuild_name_taken(&self, name: &str) -> bool {
+        self.doc.file_index(name).is_some() && self.leftover_subbuild(name).is_none()
+    }
+
     pub fn from_document(doc: Document, path: Option<PathBuf>) -> Self {
         Self::from_document_with_ids(doc, path, &Vec::new())
     }
@@ -1258,8 +1273,18 @@ impl Engine {
             return Err(format!("the subbuild is already called {old}"));
         }
         if doc.file_index(&name).is_some_and(|other| other != file) {
-            return Err("submodel name already exists".into());
+            // A leftover of a dissolved subbuild steps aside under a spare name.
+            let Some(leftover) = self.model.leftover_subbuild(&name) else {
+                return Err("submodel name already exists".into());
+            };
+            let stem = &name[..name.len() - 4];
+            let spare = (1..)
+                .map(|n| format!("{stem} (taken apart{}).ldr", if n == 1 { String::new() } else { format!(" {n}") }))
+                .find(|n| self.model.doc.file_index(n).is_none())
+                .unwrap();
+            self.rename_subbuild(leftover, &spare)?;
         }
+        let doc = &self.model.doc;
         let users: Vec<Id> = self
             .model
             .parts
@@ -1297,9 +1322,10 @@ impl Engine {
         } else {
             format!("{name}.ldr")
         };
-        if self.model.doc.file_index(&name).is_some() {
+        if self.model.subbuild_name_taken(&name) {
             return Err("submodel name already exists".into());
         }
+        let leftover = self.model.leftover_subbuild(&name);
         let file = self.model.parts[&ids[0]].file;
         if ids.iter().any(|id| self.model.parts[id].file != file) {
             return Err("selection must come from one model".into());
@@ -1322,13 +1348,23 @@ impl Engine {
                 p.line += 1;
             }
         }
-        let sub = self.model.doc.files.len();
         let first_line = self.model.parts[&ids[0]].line;
-        self.model.doc.files.push(ModelFile {
+        let fresh = ModelFile {
             name: name.clone(),
             kind: FileKind::Model,
             lines: vec![Line::new(&format!("0 FILE {name}"), eol)],
-        });
+        };
+        // A leftover file of that name (its last copy was dissolved) is filled again in place.
+        let sub = match leftover {
+            Some(f) => {
+                self.model.doc.files[f] = fresh;
+                f
+            }
+            None => {
+                self.model.doc.files.push(fresh);
+                self.model.doc.files.len() - 1
+            }
+        };
         for id in &ids {
             let p = self.model.parts.get_mut(id).unwrap();
             self.model.doc.files[p.file].lines[p.line] = Line::new("0 // moved to submodel", eol);

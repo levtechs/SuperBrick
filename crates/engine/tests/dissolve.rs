@@ -88,3 +88,25 @@ fn a_plain_piece_is_not_a_subbuild() {
     assert!(e.model.parts[&piece].rot.abs_diff_eq(e.model.parts[&piece].rot, 0.0));
     let _ = DMat3::IDENTITY;
 }
+
+#[test]
+fn a_dissolved_name_can_be_used_again() {
+    let (mut e, sub, inst) = built();
+    e.execute(Cmd::DissolveSubbuild { id: inst }).unwrap();
+    assert_eq!(e.model.leftover_subbuild("pair.ldr"), Some(sub));
+    assert!(!e.model.subbuild_name_taken("pair.ldr"));
+    let files = e.model.doc.files.len();
+    let again = e.execute(Cmd::MakeSubbuild { ids: vec![1, 2], name: "pair".into() }).unwrap()["file"].as_u64().unwrap() as usize;
+    assert_eq!(again, sub, "the leftover file is filled again");
+    assert_eq!(e.model.doc.files.len(), files, "no second file of the same name");
+    assert_eq!(instances(&e, "pair.ldr").len(), 1);
+    assert!(e.model.subbuild_name_taken("pair.ldr"));
+
+    // Renaming another subbuild onto a leftover's name moves the leftover aside.
+    let (mut e, _, inst) = built();
+    e.execute(Cmd::DissolveSubbuild { id: inst }).unwrap();
+    let other = e.execute(Cmd::MakeSubbuild { ids: vec![1], name: "one".into() }).unwrap()["file"].as_u64().unwrap() as usize;
+    e.execute(Cmd::RenameSubbuild { file: other, name: "pair".into() }).unwrap();
+    assert_eq!(e.model.doc.file_index("pair.ldr"), Some(other));
+    assert!(e.model.doc.file_index("pair (taken apart).ldr").is_some());
+}

@@ -82,3 +82,26 @@ fn a_square_subbuild_or_the_main_model_is_left_alone() {
         .execute(Cmd::ReframeSubbuild { file: sub, rot: DMat3::from_diagonal(DVec3::new(-1.0, 1.0, 1.0)), offset: DVec3::ZERO })
         .is_err(), "a mirror is not a turn");
 }
+
+#[test]
+fn a_sideways_built_subbuild_stays_standing_the_way_it_stands_in_the_model() {
+    let mut e = Engine::new(lib(), Document::parse(b"0 main\r\n", "model.ldr"), None);
+    // Studs facing sideways (+z), as on a SNOT face, and the whole thing leaning 20 degrees.
+    let lean = DMat3::from_rotation_z(20f64.to_radians()) * DMat3::from_rotation_x(-90f64.to_radians());
+    let at = |x: f64| DVec3::new(x * 1.1, 0.0, 0.0);
+    e.execute(Cmd::Add {
+        file: 0,
+        parts: vec![brick(at(0.0), lean), brick(at(60.0), lean), brick(at(120.0), lean)],
+        free: true,
+    })
+    .unwrap();
+    let ids: Vec<_> = e.model.parts.keys().copied().collect();
+    let sub = e.execute(Cmd::MakeSubbuild { ids, name: "face".into() }).unwrap()["file"].as_u64().unwrap() as usize;
+    let (rot, offset) = e.model.flat_frame(sub).unwrap();
+    e.execute(Cmd::ReframeSubbuild { file: sub, rot, offset }).unwrap();
+    for p in e.model.parts.values().filter(|p| p.file == sub) {
+        assert!(square(&p.rot));
+        let studs = p.rot * DVec3::NEG_Y;
+        assert!(studs.distance(DVec3::Z) < 1e-9, "studs still face sideways, not turned up: {studs:?}");
+    }
+}
