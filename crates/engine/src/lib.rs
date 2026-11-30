@@ -525,6 +525,8 @@ pub struct Snapshot {
     pub drafts: Vec<drafts::Draft>,
     /// The live engine's next id, so previews allocate where the engine would.
     pub next_id: Id,
+    /// Bumped whenever the drafts need checking again ([`Engine::defer_draft_checks`]).
+    pub draft_check_generation: u64,
 }
 
 /// Keys of draft chains that passed the collision check. A key covers the accepted model, the
@@ -572,6 +574,11 @@ pub struct Engine {
     redo: Vec<Model>,
     pub drafts: drafts::Drafts,
     pub validator: validation::Validator,
+    /// Leave the draft replay and collision check to someone else (the window's background
+    /// checker): edits only mark drafts whose parts changed as stale and bump
+    /// `draft_check_generation`. A person editing must never wait for an agent's drafts.
+    pub defer_draft_checks: bool,
+    pub draft_check_generation: u64,
     disk_hash: Option<u64>,
     last_rotation: Option<rotation_fit::Record>,
     /// Draft replay: ids handed out in recorded order instead of fresh allocation.
@@ -633,6 +640,8 @@ impl Engine {
             read_only: false,
             last_failure: None,
             deferred: None,
+            defer_draft_checks: false,
+            draft_check_generation: 0,
         }
     }
     /// Swap in a model read from elsewhere (another process's publish, a checkout).
@@ -667,6 +676,7 @@ impl Engine {
             saved_revision: self.saved_revision,
             drafts: self.drafts.ops.clone(),
             next_id: self.next_id,
+            draft_check_generation: self.draft_check_generation,
         }
     }
     pub fn allocate(&mut self) -> Id {
@@ -1468,6 +1478,11 @@ impl Engine {
         Ok(())
     }
     pub fn refresh_drafts(&mut self) {
+        if self.defer_draft_checks {
+            self.drafts.refresh(&self.model);
+            self.draft_check_generation += 1;
+            return;
+        }
         self.drafts.refresh(&self.model);
         let original = self.model.clone();
         let sessions: BTreeSet<_> = self
@@ -1562,6 +1577,25 @@ impl Engine {
         }
         self.model = original;
         self.drafts.refresh(&self.model);
+    }
+    /// The verdicts of a background [`refresh_drafts`](Self::refresh_drafts) run on a copy taken at
+    /// `generation`: drafts it blocked are blocked here too, unless anything changed since (then
+    /// the checker runs again on the newer state). Returns whether they were applied.
+    pub fn apply_draft_check(&mut self, generation: u64, verdicts: Vec<(u64, String, String)>) -> bool {
+        if generation != self.draft_check_generation {
+            return false;
+        }
+        for (id, state, reason) in verdicts {
+            if let Some(op) = self.drafts.ops.iter_mut().find(|o| o.id == id) {
+                if op.state == "pending" && state != "pending" {
+                    op.state = state;
+                    op.reason = reason;
+                }
+            }
+        }
+        // Drafts built on a newly blocked one follow it.
+        self.drafts.refresh(&self.model);
+        true
     }
     /// Identifies the model as far as the collision check sees it (and the checker's version), so
     /// two routes to the same parts, such as accepting a draft or replaying it, match.

@@ -91,6 +91,12 @@ pub struct State {
     pub command_json: String,
     pub sub_name: String,
     pub load_rx: Option<mpsc::Receiver<Result<Loaded, String>>>,
+    /// The agents' drafts are replayed and collision-checked here, off the window's threads:
+    /// the running check (the generation it started from) and the last generation settled.
+    pub draft_check: Option<(u64, mpsc::Receiver<Vec<(u64, String, String)>>)>,
+    pub draft_checked: u64,
+    /// The generation last seen and since when: a check starts once edits pause.
+    pub draft_check_seen: (u64, Instant),
     /// The open `.sb` project, if any.
     pub link: Option<crate::project::Link>,
     /// Preferences as last written, to notice changes.
@@ -484,6 +490,9 @@ impl State {
     }
     /// Put an opened project into the engine and start following it.
     pub fn attach_project(&mut self, mut o: crate::project::Opened, ctx: &egui::Context) -> Result<(), String> {
+        // A check still running belongs to the project before.
+        self.draft_check = None;
+        self.draft_checked = u64::MAX;
         if o.prepared.is_none() {
             o.prepare(self.lib.clone());
         }
@@ -613,6 +622,59 @@ impl State {
             }
         }
         link.tick(&self.snapshot);
+    }
+    /// Check the agents' drafts against the model in the background. Edits only bump a
+    /// generation; once they pause, a copy is replayed and checked on another thread (with its
+    /// own checker process) and its verdicts land only if nothing changed meanwhile.
+    pub fn draft_check_tick(&mut self, ctx: &egui::Context) {
+        const SETTLE: Duration = Duration::from_millis(300);
+        if let Some((generation, rx)) = &self.draft_check {
+            let generation = *generation;
+            match rx.try_recv() {
+                Ok(verdicts) => {
+                    self.draft_check = None;
+                    self.draft_checked = generation;
+                    let _ = self.handle.call(move |e| Ok(e.apply_draft_check(generation, verdicts)));
+                    self.snapshot = self.handle.snapshot();
+                }
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.draft_check = None;
+                    self.draft_checked = generation;
+                }
+            }
+        }
+        let generation = self.snapshot.draft_check_generation;
+        if generation == self.draft_checked {
+            return;
+        }
+        if self.draft_check_seen.0 != generation {
+            self.draft_check_seen = (generation, Instant::now());
+        }
+        if !self.snapshot.drafts.iter().any(|d| d.state == "pending") {
+            self.draft_checked = generation;
+            return;
+        }
+        let waited = self.draft_check_seen.1.elapsed();
+        if waited < SETTLE {
+            ctx.request_repaint_after(SETTLE - waited);
+            return;
+        }
+        let snapshot = self.snapshot.clone();
+        let lib = self.lib.clone();
+        let ctx = ctx.clone();
+        let (tx, rx) = mpsc::channel();
+        self.draft_check = Some((generation, rx));
+        let _ = std::thread::Builder::new().name("sb-draft-check".into()).spawn(move || {
+            let mut e = Engine::from_model(lib, snapshot.model.clone());
+            e.drafts.ops = snapshot.drafts.clone();
+            if let Some(path) = snapshot.model.path.clone().filter(|p| crate::project::is_project(p)) {
+                e.set_validation_memo(store::Store::validation_memo(path));
+            }
+            engine::connectors::in_background(|| e.refresh_drafts());
+            let _ = tx.send(e.drafts.ops.iter().map(|o| (o.id, o.state.clone(), o.reason.clone())).collect());
+            ctx.request_repaint();
+        });
     }
     /// Remember the paint colour and recent pieces across launches (and in the project).
     pub fn prefs_tick(&mut self) {
@@ -773,6 +835,9 @@ impl App {
             command_json: "{\"ids\": [], \"delta\": [20, 0, 0]}".into(),
             sub_name: "subbuild".into(),
             load_rx: None,
+            draft_check: None,
+            draft_checked: 0,
+            draft_check_seen: (0, Instant::now()),
             link: None,
             saved_prefs: serde_json::json!({"color": start_color, "recent": start_recent}),
             pending_open: None,
@@ -1048,6 +1113,7 @@ impl App {
             }
         }
         self.st.project_tick();
+        self.st.draft_check_tick(ctx);
         self.st.prefs_tick();
         if let Some(p) = self.st.pending_open.take() {
             self.st.open(p, ctx);

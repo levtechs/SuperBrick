@@ -6,6 +6,7 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+libc = "0.2"
 engine.workspace = true
 store.workspace = true
 ldraw.workspace = true

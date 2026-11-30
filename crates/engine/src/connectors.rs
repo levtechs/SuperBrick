@@ -96,6 +96,18 @@ fn start() -> Result<Backend> {
         child,
     })
 }
+thread_local! {
+    static BACKGROUND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+/// Run `f` with this thread's backend requests going to a process of their own, so a long
+/// background check never makes an interactive request wait for the shared checker.
+pub fn in_background<T>(f: impl FnOnce() -> T) -> T {
+    let was = BACKGROUND.with(|b| b.replace(true));
+    let out = f();
+    BACKGROUND.with(|b| b.set(was));
+    out
+}
+
 pub fn request(model: &Model, file: usize, mut action: Value) -> Result<Value> {
     if file >= model.doc.files.len() {
         return Err("unknown model file".into());
@@ -146,17 +158,27 @@ pub fn request(model: &Model, file: usize, mut action: Value) -> Result<Value> {
     static PICK_SERVICE: OnceLock<Mutex<Option<Backend>>> = OnceLock::new();
     // The checker keeps its own process (and pair cache): a cold full check never blocks a drag.
     static CHECK_SERVICE: OnceLock<Mutex<Option<Backend>>> = OnceLock::new();
-    let service = match action["action"].as_str() {
+    static BACKGROUND_SERVICE: OnceLock<Mutex<Option<Backend>>> = OnceLock::new();
+    let service = if BACKGROUND.with(|b| b.get()) {
+        &BACKGROUND_SERVICE
+    } else {
+        match action["action"].as_str() {
         Some("endpoints" | "compatible") => &PICK_SERVICE,
         Some("validate" | "check_candidates") => &CHECK_SERVICE,
         _ => &SERVICE,
+        }
     };
     let mut slot = service
         .get_or_init(|| Mutex::new(None))
         .lock()
         .map_err(|_| "connector service lock poisoned")?;
     if slot.is_none() {
-        *slot = Some(start()?);
+        let backend = start()?;
+        if std::ptr::eq(service, &BACKGROUND_SERVICE) {
+            // Background checks may run slower; they must never take CPU from the window.
+            lower_priority(backend.child.id());
+        }
+        *slot = Some(backend);
     }
     let service = slot.as_mut().unwrap();
     let result = (|| -> Result<Value> {
@@ -187,6 +209,13 @@ pub fn request(model: &Model, file: usize, mut action: Value) -> Result<Value> {
         }
     }
     result
+}
+/// Run a process at a lower CPU priority (`nice` 10), so it yields to the window.
+pub fn lower_priority(pid: u32) {
+    #[cfg(unix)]
+    unsafe {
+        libc::setpriority(libc::PRIO_PROCESS, pid as libc::id_t, 10);
+    }
 }
 pub fn analyze(model: &Model, file: usize) -> Result<Analysis> {
     serde_json::from_value(request(model, file, json!({"action":"analyze"}))?)

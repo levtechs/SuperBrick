@@ -150,3 +150,52 @@ fn a_remembered_check_never_hides_a_new_clash() {
     assert_eq!(state(&n, first), "pending");
     assert_eq!(state(&n, first + 1), "blocked", "{:?}", n.drafts.ops);
 }
+
+#[test]
+fn a_window_defers_the_draft_check_and_takes_only_current_verdicts() {
+    let mut e = scene();
+    e.observe("claude");
+    let add = Cmd::Add {
+        file: 0,
+        parts: vec![PartSpec { name: "3005.dat".into(), color: 2, pos: DVec3::new(60., 0., 20.), rot: DMat3::IDENTITY, id: None }],
+        free: false,
+    };
+    let first = e.propose("claude".into(), 1, add).unwrap()["draft"].as_u64().unwrap();
+    let mut later = e.drafts.ops.iter().find(|d| d.id == first).unwrap().clone();
+    later.id = first + 1;
+    later.commands = vec![Cmd::Move { ids: vec![2], delta: DVec3::new(60., 0., 0.), free: false }];
+    later.allocated.clear();
+    later.fits.clear();
+    later.dependencies.clear();
+    later.refs.clear();
+    later.base = [(2, e.model.parts[&2].content_hash())].into_iter().collect();
+    later.touched = Default::default();
+    later.touched.modified.insert(2);
+
+    // The window's engine: taking in the clashing draft costs nothing and decides nothing yet.
+    e.defer_draft_checks = true;
+    let generation = e.draft_check_generation;
+    e.load_drafts(vec![later]);
+    let state = |e: &Engine, id: u64| e.drafts.ops.iter().find(|d| d.id == id).unwrap().state.clone();
+    assert_eq!(state(&e, first + 1), "pending");
+    assert!(e.draft_check_generation > generation);
+
+    // The background checker, on a copy.
+    let check = |e: &Engine| {
+        let mut c = Engine::from_model(e.lib.clone(), e.model.clone());
+        c.drafts.ops = e.drafts.ops.clone();
+        engine::connectors::in_background(|| c.refresh_drafts());
+        c.drafts.ops.iter().map(|o| (o.id, o.state.clone(), o.reason.clone())).collect::<Vec<_>>()
+    };
+    let verdicts = check(&e);
+    // Verdicts on a state that has changed since are dropped (the checker runs again).
+    let started = e.draft_check_generation;
+    e.execute(Cmd::Paint { ids: vec![1], color: 14 }).unwrap();
+    assert!(!e.apply_draft_check(started, verdicts));
+    assert_eq!(state(&e, first + 1), "pending");
+    // Current ones land.
+    let started = e.draft_check_generation;
+    assert!(e.apply_draft_check(started, check(&e)));
+    assert_eq!(state(&e, first), "pending");
+    assert_eq!(state(&e, first + 1), "blocked");
+}

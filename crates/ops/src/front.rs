@@ -603,6 +603,9 @@ pub fn mcp(user: &str, project: Option<PathBuf>, any_project: bool) -> Result<()
         crate::human_allowed()?;
         return Err(format!("sb mcp serves agents: start it with --user claude (or codex…), not {:?}", crate::HUMAN));
     }
+    // An agent may be slower, but it must never make the human's window stutter: run the
+    // server (and the Python helpers it starts, which inherit this) at a lower CPU priority.
+    engine::connectors::lower_priority(std::process::id());
     let server = Arc::new(Server::new(user, any_project));
     let out: Arc<Mutex<std::io::Stdout>> = Arc::new(Mutex::new(std::io::stdout()));
     let mut pending = Vec::new();

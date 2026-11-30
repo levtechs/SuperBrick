@@ -72,6 +72,9 @@ impl Opened {
         n.drafts.ops = self.drafts.clone();
         n.set_id_reserver(Store::id_reserver(self.path.clone()));
         n.set_validation_memo(Store::validation_memo(self.path.clone()));
+        // The window never waits for the agents' drafts to be checked: that runs in the
+        // background (`State::draft_check_tick`).
+        n.defer_draft_checks = true;
         n.refresh_drafts();
         self.prepared = Some(Box::new(n));
     }

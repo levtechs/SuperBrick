@@ -1121,6 +1121,7 @@ version = "0.2.0"
 dependencies = [
  "glam",
  "ldraw",
+ "libc",
  "parking_lot",
  "physics",
  "rayon",
@@ -2428,6 +2429,7 @@ dependencies = [
  "epaint_default_fonts",
  "glam",
  "ldraw",
+ "libc",
  "png",
  "render",
  "search",
