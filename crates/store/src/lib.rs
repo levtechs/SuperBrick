@@ -331,9 +331,20 @@ impl Store {
             Ok(n == 1)
         })
     }
-    /// Reserve `n` consecutive draft ids, so drafts from different processes never collide.
+    /// Reserve `n` consecutive draft ids `[start, start + n)`, so drafts from different processes
+    /// never collide. The block starts past every draft already stored, even ones written by a
+    /// version that did not reserve.
     pub fn reserve_draft_ids(&mut self, n: u64) -> Result<u64> {
-        self.write(|tx| Ok(Self::bump(tx, "next_draft_id", n, 1)?))
+        self.write(|tx| {
+            let top: Option<i64> = tx.query_row("SELECT MAX(id) FROM drafts", [], |r| r.get(0))?;
+            let floor = top.map_or(1, |t| t as u64 + 1);
+            let start = Self::bump(tx, "next_draft_id", 0, 1)?.max(floor);
+            tx.execute(
+                "INSERT OR REPLACE INTO meta(key,value) VALUES('next_draft_id',?1)",
+                params![(start + n).to_string()],
+            )?;
+            Ok(start)
+        })
     }
 
     // ---- blobs ------------------------------------------------------------------------------

@@ -679,7 +679,11 @@ fn run_once(s: &mut Session, args: &Value) -> Result<Reply> {
     for attempt in 0..2 {
         let mut failed: Option<usize> = None;
         let mut done: Vec<Done> = Vec::new();
-        s.engine.drafts.next = s.engine.drafts.next.max(s.store.reserve_draft_ids(1)?);
+        if !dry {
+            // The draft's id comes from the project file, so agents in other processes (even
+            // ones sharing a user name) never pick the same one.
+            s.engine.drafts.next = s.store.reserve_draft_ids(1)? - 1;
+        }
         let Session { engine, store, lib, user: who, last, .. } = &mut *s;
         let ctx = Ctx { lib: &*lib, store: &*store, user: who.as_str(), last: last.as_slice() };
         let result = engine.propose_with(&user, turn, &label, dry, |tx| {

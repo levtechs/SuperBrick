@@ -1,6 +1,6 @@
 //! Per-user records kept beside the model: drafts, observations, selections, candidate sets,
 //! preferences and generated assets.
-use crate::{Result, Store, now, sql};
+use crate::{Result, Store, TxError, now, sql};
 use engine::{Id, drafts::Draft};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -65,16 +65,29 @@ impl Store {
         }
         let rows: Vec<_> = drafts
             .iter()
-            .map(|d| (d.id, d.session.clone(), d.state.clone(), serde_json::to_string(d).unwrap()))
+            .map(|d| (d, d.id, d.session.clone(), d.state.clone(), serde_json::to_string(d).unwrap()))
             .collect();
         let origin = self.origin().to_string();
         self.write(|tx| {
-            for (id, user, state, json) in &rows {
+            for (draft, id, user, state, json) in &rows {
                 let old: Option<String> = tx
                     .query_row("SELECT json FROM drafts WHERE id=?1", [*id as i64], |r| r.get(0))
                     .optional()?;
                 if old.as_deref() == Some(json.as_str()) {
                     continue;
+                }
+                if let Some(old) = old.as_deref().and_then(|o| serde_json::from_str::<Draft>(o).ok()) {
+                    // Another process may have written this row since we read it. Never let a
+                    // different draft take over the id, and never undo a decision (accepted,
+                    // rejected, withdrawn) with a copy read before it was made.
+                    if !same_draft(&old, draft) {
+                        return Err(TxError::Msg(format!(
+                            "conflict: draft {id} is already taken by another draft from {}", old.session
+                        )));
+                    }
+                    if decided(&old.state) && old.state != *state {
+                        continue;
+                    }
                 }
                 tx.execute(
                     "INSERT INTO drafts(id,user,branch,state,json,created,updated) VALUES(?1,?2,?3,?4,?5,?6,?6) \
@@ -392,4 +405,17 @@ fn row_asset(r: &rusqlite::Row) -> rusqlite::Result<Asset> {
         meta: serde_json::from_str(&meta).unwrap_or(Value::Null),
         created: r.get(7)?,
     })
+}
+
+/// Whether two records are the same proposal (a draft's user and commands never change after it
+/// is made; its state, reason and note do).
+fn same_draft(a: &Draft, b: &Draft) -> bool {
+    a.session == b.session
+        && a.turn == b.turn
+        && serde_json::to_value(&a.commands).ok() == serde_json::to_value(&b.commands).ok()
+}
+
+/// A human's or agent's final word on a draft.
+fn decided(state: &str) -> bool {
+    matches!(state, "accepted" | "rejected" | "withdrawn")
 }

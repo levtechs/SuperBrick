@@ -235,3 +235,54 @@ fn drafts_persist_and_reload() {
     assert_eq!(eff.parts[&id].color, 2);
     assert_eq!(e2.model.parts[&id].color, model.parts[&id].color);
 }
+
+/// A pending paint draft by `user`, made in its own engine with the id `id`.
+fn paint_draft(s: &Store, user: &str, id: u64, color: i32) -> engine::drafts::Draft {
+    let mut e = engine::Engine::from_model(lib(), s.load("main").unwrap().1);
+    e.drafts.next = id - 1;
+    e.observe(user);
+    let part = *e.model.parts.keys().next().unwrap();
+    e.propose(user.into(), 1, engine::Cmd::Paint { ids: vec![part], color }).unwrap();
+    e.drafts.ops.pop().unwrap()
+}
+
+#[test]
+fn processes_sharing_a_project_never_get_the_same_draft_id() {
+    let p = tmp("draft-ids.sb");
+    let mut a = Store::import(&p, Document::parse(MPD.as_bytes(), "main.ldr"), "human").unwrap();
+    let mut b = Store::open(&p).unwrap();
+    let ids: Vec<u64> = (0..4).map(|i| if i % 2 == 0 { &mut a } else { &mut b }.reserve_draft_ids(1).unwrap()).collect();
+    let mut unique = ids.clone();
+    unique.dedup();
+    assert_eq!(unique.len(), 4, "{ids:?}");
+
+    // A draft written by a version that did not reserve (the counter lags it): the next
+    // reservation still starts past it.
+    let old = paint_draft(&a, "claude", 50, 2);
+    a.save_drafts("main", &[old]).unwrap();
+    assert_eq!(b.reserve_draft_ids(1).unwrap(), 51);
+}
+
+#[test]
+fn a_stale_copy_cannot_undo_a_decision_or_take_another_drafts_id() {
+    let p = tmp("draft-race.sb");
+    let mut a = Store::import(&p, Document::parse(MPD.as_bytes(), "main.ldr"), "human").unwrap();
+    let mut b = Store::open(&p).unwrap();
+    let id = a.reserve_draft_ids(1).unwrap();
+    let draft = paint_draft(&a, "claude", id, 2);
+    a.save_drafts("main", &[draft.clone()]).unwrap();
+
+    // b rejects it; a, still holding the pending copy it read before, saves that copy back.
+    let mut rejected = b.draft(id).unwrap().unwrap();
+    rejected.state = "rejected".into();
+    b.save_drafts("main", &[rejected]).unwrap();
+    a.save_drafts("main", &[draft]).unwrap();
+    assert_eq!(b.draft(id).unwrap().unwrap().state, "rejected");
+
+    // Another agent's draft with the same id is refused, not written over the first.
+    let other = paint_draft(&b, "claude", id, 4);
+    let err = b.save_drafts("main", &[other]).unwrap_err();
+    assert!(err.contains("already taken"), "{err}");
+    let kept = a.draft(id).unwrap().unwrap();
+    assert!(matches!(kept.commands[..], [engine::Cmd::Paint { color: 2, .. }]), "{:?}", kept.commands);
+}
