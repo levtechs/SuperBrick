@@ -287,14 +287,13 @@ pub fn ui(st: &mut State, i: usize, ui: &mut egui::Ui) {
     let rect = ui.available_rect_before_wrap();
     let resp = ui.allocate_rect(rect, Sense::click_and_drag());
     let painter = ui.painter_at(rect);
+    if st.load_rx.is_some() {
+        loading_overlay(ui, rect, &st.message);
+    }
     let Some(l) = v.loaded.as_mut() else {
-        painter.text(
-            rect.center(),
-            egui::Align2::CENTER_CENTER,
-            "Loading scene…",
-            egui::FontId::proportional(15.0),
-            Color32::GRAY,
-        );
+        if st.load_rx.is_none() {
+            loading_overlay(ui, rect, "Loading scene…");
+        }
         return;
     };
     if let Some((file, indices, revision, serial)) = &st.issue {
@@ -764,4 +763,32 @@ mod zoom_tests {
             assert_eq!(cam.target, original.target);
         }
     }
+}
+
+/// A spinner over the viewport while a project opens or the scene builds. Only this panel waits:
+/// the rest of the window stays usable.
+fn loading_overlay(ui: &egui::Ui, rect: egui::Rect, text: &str) {
+    let painter = ui
+        .ctx()
+        .layer_painter(egui::LayerId::new(egui::Order::Foreground, ui.id().with("loading")))
+        .with_clip_rect(rect);
+    painter.rect_filled(rect, 0.0, Color32::from_black_alpha(110));
+    let center = rect.center() - egui::vec2(0.0, 14.0);
+    let t = ui.input(|i| i.time) as f32;
+    let r = 16.0;
+    let points: Vec<egui::Pos2> = (0..=24)
+        .map(|k| {
+            let a = t * 5.0 + k as f32 / 24.0 * std::f32::consts::PI * 1.5;
+            center + egui::vec2(a.cos(), a.sin()) * r
+        })
+        .collect();
+    painter.add(egui::Shape::line(points, egui::Stroke::new(3.0, Color32::from_gray(220))));
+    painter.text(
+        center + egui::vec2(0.0, r + 18.0),
+        egui::Align2::CENTER_CENTER,
+        text,
+        egui::FontId::proportional(15.0),
+        Color32::from_gray(220),
+    );
+    ui.ctx().request_repaint();
 }

@@ -380,7 +380,7 @@ impl Engine {
         self.effective_cache = None;
     }
     /// Identifies the shared model's content (text, ids and view flags) for caching.
-    fn model_fingerprint(&self) -> u64 {
+    pub(crate) fn model_fingerprint(&self) -> u64 {
         let mut text = self.model.doc.to_bytes();
         for (id, p) in &self.model.parts {
             text.extend_from_slice(format!("|{id}:{}:{}:{}", p.file, p.line, p.flags()).as_bytes());

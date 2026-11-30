@@ -458,21 +458,26 @@ impl Model {
         if f.kind != FileKind::Model {
             return Err("cannot edit embedded data".into());
         }
+        // Before a trailing `0 NOFILE`, else at the end. Look from the end: replaying hundreds of
+        // drafts adds thousands of parts, and a scan of every line per part made opening slow.
         let at = f
             .lines
             .iter()
-            .position(|l| matches!(l.kind, LineKind::NoFile))
-            .unwrap_or(f.lines.len());
+            .rposition(|l| !matches!(l.kind, LineKind::NoFile))
+            .map_or(0, |i| i + 1);
         if at > 0 && f.lines[at - 1].eol == ldraw::model::Eol::None {
             f.lines[at - 1].eol = self.doc.eol;
         }
+        let end = at == f.lines.len();
         f.lines.insert(at, line);
-        for p in self
-            .parts
-            .values_mut()
-            .filter(|p| p.file == file && p.line >= at)
-        {
-            p.line += 1;
+        if !end {
+            for p in self
+                .parts
+                .values_mut()
+                .filter(|p| p.file == file && p.line >= at)
+            {
+                p.line += 1;
+            }
         }
         Ok(at)
     }
@@ -522,6 +527,41 @@ pub struct Snapshot {
     pub next_id: Id,
 }
 
+/// Keys of draft chains that passed the collision check. A key covers the accepted model, the
+/// session, its pending drafts in order and the checker's version, so any change misses.
+pub trait ValidationMemo: Send {
+    /// Recent checked states: a [collision fingerprint](Engine::refresh_drafts) and the parts
+    /// found clear of collisions in it.
+    fn entries(&mut self) -> Vec<(u64, Vec<Id>)>;
+    fn remember(&mut self, state: u64, ids: &[Id]);
+}
+
+/// The parts of `all` that still need the collision check, given checked states in `memo`.
+/// None when this very state was checked with these parts. Otherwise, at the latest earlier point
+/// of the chain that was checked, only the parts drafts changed after it: every other part is
+/// where it was then, so a clash between two of them would have been found then.
+fn checked_since(
+    memo: &[(u64, BTreeSet<Id>)],
+    state: u64,
+    states: &[u64],
+    changed: &[(usize, Vec<Id>)],
+    all: &[Id],
+) -> Vec<Id> {
+    if memo.iter().any(|(fp, ids)| *fp == state && all.iter().all(|i| ids.contains(i))) {
+        return Vec::new();
+    }
+    let mut later: BTreeSet<Id> = BTreeSet::new();
+    for k in (0..states.len()).rev() {
+        if let Some((_, ids)) = memo.iter().find(|(fp, _)| *fp == states[k]) {
+            if all.iter().filter(|i| !later.contains(i)).all(|i| ids.contains(i)) {
+                return all.iter().copied().filter(|i| later.contains(i)).collect();
+            }
+        }
+        later.extend(changed[k].1.iter().copied());
+    }
+    all.to_vec()
+}
+
 pub struct Engine {
     pub model: Model,
     pub lib: Arc<Library>,
@@ -548,6 +588,9 @@ pub struct Engine {
     pub(crate) effective_cache: Option<((u64, String, Vec<u64>), Model)>,
     /// Block id source shared between processes (a project file's reserved ranges).
     reserve: Option<Box<dyn FnMut() -> Option<(Id, Id)> + Send>>,
+    /// Draft chains already found free of collisions, so reopening an unchanged project skips
+    /// the check (see [`Engine::set_validation_memo`]).
+    validated: Option<Box<dyn ValidationMemo>>,
     block_end: Id,
     /// A follower view of a project another process writes: edits are refused.
     pub read_only: bool,
@@ -585,6 +628,7 @@ impl Engine {
             recorded_fits: None,
             effective_cache: None,
             reserve: None,
+            validated: None,
             block_end: Id::MAX,
             read_only: false,
             last_failure: None,
@@ -610,6 +654,11 @@ impl Engine {
     pub fn set_id_reserver(&mut self, reserve: Box<dyn FnMut() -> Option<(Id, Id)> + Send>) {
         self.reserve = Some(reserve);
         self.block_end = self.next_id;
+    }
+    /// Remember which draft chains passed the collision check (for example in the project file),
+    /// so the slow check runs once per chain rather than on every open.
+    pub fn set_validation_memo(&mut self, memo: Box<dyn ValidationMemo>) {
+        self.validated = Some(memo);
     }
     pub fn snapshot(&self) -> Snapshot {
         Snapshot {
@@ -822,6 +871,7 @@ impl Engine {
                 if parts.is_empty() || parts.len() > 10000 {
                     return Err("add requires 1..10000 parts".into());
                 }
+                let mut steps: Option<u32> = None;
                 for spec in parts {
                     check_pose(spec.pos, spec.rot)?;
                     if spec.name.chars().any(char::is_control)
@@ -856,11 +906,12 @@ impl Engine {
                         rot: spec.rot,
                     };
                     let line = self.model.append(file, Line::part(p, self.model.doc.eol))?;
-                    let step = self.model.doc.files[file]
-                        .parts()
-                        .find(|(li, _, _)| *li == line)
-                        .unwrap()
-                        .2;
+                    // The step boundaries before the new line: all of them, less any in the short
+                    // tail after it (counted once per command, not once per part).
+                    let lines = &self.model.doc.files[file].lines;
+                    let is_step = |l: &&Line| matches!(l.kind, LineKind::Step | LineKind::RotStep);
+                    let total = *steps.get_or_insert_with(|| lines.iter().filter(is_step).count() as u32);
+                    let step = 1 + total - lines[line + 1..].iter().filter(is_step).count() as u32;
                     self.model.parts.insert(
                         id,
                         Part {
@@ -1028,26 +1079,27 @@ impl Engine {
                     return Err("group selection must be in one model".into());
                 }
                 // Scope the markers around each selected source line, without grouping unselected parts.
-                let mut lines: Vec<usize> =
-                    ids.iter().map(|id| self.model.parts[id].line).collect();
-                lines.sort_unstable();
-                for line in lines.into_iter().rev() {
-                    for (at, text) in [
-                        (line + 1, "0 !LEOCAD GROUP END".to_string()),
-                        (line, format!("0 !LEOCAD GROUP BEGIN {name}")),
-                    ] {
-                        self.model.doc.files[file]
-                            .lines
-                            .insert(at, Line::new(&text, self.model.doc.eol));
-                        for p in self
-                            .model
-                            .parts
-                            .values_mut()
-                            .filter(|p| p.file == file && p.line >= at)
-                        {
-                            p.line += 1;
-                        }
+                // One pass over the file: replaying hundreds of drafts groups thousands of parts, and
+                // inserting the markers one at a time (shifting every part each time) made opening slow.
+                let selected: BTreeSet<usize> = ids.iter().map(|id| self.model.parts[id].line).collect();
+                let eol = self.model.doc.eol;
+                let old = std::mem::take(&mut self.model.doc.files[file].lines);
+                let mut moved = Vec::with_capacity(old.len());
+                let mut lines = Vec::with_capacity(old.len() + 2 * selected.len());
+                for (i, line) in old.into_iter().enumerate() {
+                    if selected.contains(&i) {
+                        lines.push(Line::new(&format!("0 !LEOCAD GROUP BEGIN {name}"), eol));
+                        moved.push(lines.len());
+                        lines.push(line);
+                        lines.push(Line::new("0 !LEOCAD GROUP END", eol));
+                    } else {
+                        moved.push(lines.len());
+                        lines.push(line);
                     }
+                }
+                self.model.doc.files[file].lines = lines;
+                for p in self.model.parts.values_mut().filter(|p| p.file == file) {
+                    p.line = moved[p.line];
                 }
                 changed = ids;
                 json!({"group":name})
@@ -1425,6 +1477,15 @@ impl Engine {
             .filter(|o| o.state == "pending")
             .map(|o| o.session.clone())
             .collect();
+        // States already checked, and the parts checked in each (see `ValidationMemo`).
+        let memo: Vec<(u64, BTreeSet<Id>)> = self
+            .validated
+            .as_mut()
+            .map(|m| m.entries())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(fp, ids)| (fp, ids.into_iter().collect()))
+            .collect();
         for session in sessions {
             self.model = original.clone();
             let ops: Vec<_> = self
@@ -1436,10 +1497,17 @@ impl Engine {
                 .map(|(i, o)| (i, o.clone()))
                 .collect();
             let mut changed: Vec<(usize, Vec<Id>)> = Vec::new();
+            // The fingerprint after each applied draft, only when there is a memo to match.
+            let mut states: Vec<u64> = Vec::new();
             for (i, op) in ops {
                 let before = self.model.clone();
                 match self.apply_draft_unchecked(&op) {
-                    Ok((_, ids)) => changed.push((i, ids)),
+                    Ok((_, ids)) => {
+                        changed.push((i, ids));
+                        if !memo.is_empty() {
+                            states.push(self.collision_fingerprint());
+                        }
+                    }
                     Err(reason) => {
                         self.model = before;
                         self.drafts.ops[i].state = "blocked".into();
@@ -1449,31 +1517,67 @@ impl Engine {
             }
             // One legality check for the whole chain (not one per replayed command): a clash with
             // something added to the shared model since blocks the draft that placed the part.
-            let all: Vec<Id> = changed.iter().flat_map(|(_, ids)| ids.iter().copied()).collect();
-            if !all.is_empty() {
-                if let Err(reason) = self.validate_changes(&all) {
-                    // Blame the newest draft that placed either side of the clash: an earlier,
-                    // already checked draft never becomes invalid because of a later one.
-                    let clash = self.last_failure.as_ref().map(|f| &f["collisions"][0]);
-                    let sides: Vec<Id> = clash
-                        .into_iter()
-                        .flat_map(|c| [c["moving"].as_u64(), c["blocker"].as_u64()])
-                        .flatten()
-                        .collect();
-                    let culprit = changed
-                        .iter()
-                        .rev()
-                        .find(|(_, ids)| ids.iter().any(|id| sides.contains(id)))
-                        .map(|(i, _)| *i);
-                    if let Some(i) = culprit {
-                        self.drafts.ops[i].state = "blocked".into();
-                        self.drafts.ops[i].reason = reason;
-                    }
+            // Each part once, and only parts still in the model: later drafts often touch the same
+            // parts again, or remove them.
+            let all: Vec<Id> = changed
+                .iter()
+                .flat_map(|(_, ids)| ids.iter().copied())
+                .filter(|id| self.model.parts.contains_key(id))
+                .collect::<BTreeSet<Id>>()
+                .into_iter()
+                .collect();
+            if all.is_empty() {
+                continue;
+            }
+            let state = if self.validated.is_some() { self.collision_fingerprint() } else { 0 };
+            let check = checked_since(&memo, state, &states, &changed, &all);
+            if check.is_empty() {
+                continue;
+            }
+            let result = self.validate_changes(&check);
+            if result.is_ok() {
+                if let Some(m) = self.validated.as_mut() {
+                    m.remember(state, &all);
+                }
+            }
+            if let Err(reason) = result {
+                // Blame the newest draft that placed either side of the clash: an earlier,
+                // already checked draft never becomes invalid because of a later one.
+                let clash = self.last_failure.as_ref().map(|f| &f["collisions"][0]);
+                let sides: Vec<Id> = clash
+                    .into_iter()
+                    .flat_map(|c| [c["moving"].as_u64(), c["blocker"].as_u64()])
+                    .flatten()
+                    .collect();
+                let culprit = changed
+                    .iter()
+                    .rev()
+                    .find(|(_, ids)| ids.iter().any(|id| sides.contains(id)))
+                    .map(|(i, _)| *i);
+                if let Some(i) = culprit {
+                    self.drafts.ops[i].state = "blocked".into();
+                    self.drafts.ops[i].reason = reason;
                 }
             }
         }
         self.model = original;
         self.drafts.refresh(&self.model);
+    }
+    /// Identifies the model as far as the collision check sees it (and the checker's version), so
+    /// two routes to the same parts, such as accepting a draft or replaying it, match.
+    fn collision_fingerprint(&self) -> u64 {
+        let mut text = format!("{}|{}|", env!("CARGO_PKG_VERSION"), checker_version()).into_bytes();
+        for (id, p) in &self.model.parts {
+            text.extend_from_slice(&id.to_le_bytes());
+            text.extend_from_slice(&(p.file as u64).to_le_bytes());
+            text.extend_from_slice(p.name.as_bytes());
+            text.extend_from_slice(&p.color.to_le_bytes());
+            for v in p.pos.to_array().into_iter().chain(p.rot.to_cols_array()) {
+                text.extend_from_slice(&v.to_bits().to_le_bytes());
+            }
+            text.push(p.flags() as u8);
+        }
+        ldraw::num::fnv1a64(&text)
     }
     pub fn save(&mut self, path: Option<PathBuf>) -> Result<()> {
         let path = path
@@ -1581,5 +1685,34 @@ impl Handle {
     }
     pub fn command(&self, cmd: Cmd) -> Result<Value> {
         self.call(move |e| e.execute(cmd))
+    }
+}
+
+/// Changes whenever the collision checker does, so remembered results from an older one are not
+/// trusted.
+fn checker_version() -> u64 {
+    static V: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *V.get_or_init(|| ldraw::num::fnv1a64(include_bytes!("connectors.py")))
+}
+
+#[cfg(test)]
+mod memo_tests {
+    use super::checked_since;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn checks_only_what_changed_since_the_latest_checked_state() {
+        let set = |v: &[u64]| v.iter().copied().collect::<BTreeSet<_>>();
+        let changed = vec![(0, vec![1, 2]), (1, vec![3]), (2, vec![4, 2])];
+        let states = [10, 11, 12];
+        let all = [1, 2, 3, 4];
+        // Nothing remembered: everything.
+        assert_eq!(checked_since(&[], 12, &states, &changed, &all), all);
+        // The final state itself: nothing.
+        assert!(checked_since(&[(12, set(&all))], 12, &states, &changed, &all).is_empty());
+        // After draft 1: the parts draft 2 touched.
+        assert_eq!(checked_since(&[(11, set(&[1, 2, 3]))], 12, &states, &changed, &all), vec![2, 4]);
+        // A remembered state that did not cover a part that is unchanged since: everything.
+        assert_eq!(checked_since(&[(11, set(&[1, 2]))], 12, &states, &changed, &all), all);
     }
 }

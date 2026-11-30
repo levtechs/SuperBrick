@@ -216,7 +216,12 @@ pub fn ui(home: &mut Home, lib: &Arc<Library>, current: Option<String>, notice: 
                 });
                 if !notice.is_empty() {
                     ui.add_space(10.0);
-                    ui.label(egui::RichText::new(notice).color(ui.visuals().warn_fg_color));
+                    ui.horizontal(|ui| {
+                        if notice.starts_with("Opening") {
+                            ui.spinner();
+                        }
+                        ui.label(egui::RichText::new(notice).color(ui.visuals().warn_fg_color));
+                    });
                 }
                 ui.add_space(30.0);
                 ui.label(egui::RichText::new("Recent").size(18.0).strong());

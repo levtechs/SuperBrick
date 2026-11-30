@@ -123,6 +123,7 @@ impl Session {
         let (w, model) = store.load("main")?;
         let mut engine = Engine::from_model(lib.clone(), model);
         engine.set_id_reserver(Store::id_reserver_sized(path.to_path_buf(), 64));
+        engine.set_validation_memo(Store::validation_memo(path.to_path_buf()));
         let scope = format!("user:{user}");
         let last = store
             .pref(&scope, "last")?

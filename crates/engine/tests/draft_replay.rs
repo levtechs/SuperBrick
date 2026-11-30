@@ -93,3 +93,60 @@ fn a_clash_between_drafts_blocks_the_newer_draft() {
     assert_eq!(state(&e, first), "pending", "the earlier, checked draft stays");
     assert_eq!(state(&e, first + 1), "blocked", "the clashing newer draft is blocked");
 }
+
+/// An in-memory stand-in for the project's stored memo, shared by the engines that open it.
+#[derive(Clone, Default)]
+struct Memo(Arc<std::sync::Mutex<Vec<(u64, Vec<u64>)>>>);
+impl engine::ValidationMemo for Memo {
+    fn entries(&mut self) -> Vec<(u64, Vec<u64>)> {
+        self.0.lock().unwrap().clone()
+    }
+    fn remember(&mut self, state: u64, ids: &[u64]) {
+        self.0.lock().unwrap().push((state, ids.to_vec()));
+    }
+}
+
+#[test]
+fn a_remembered_check_never_hides_a_new_clash() {
+    let mut e = scene();
+    e.observe("claude");
+    let add = Cmd::Add {
+        file: 0,
+        parts: vec![PartSpec { name: "3005.dat".into(), color: 2, pos: DVec3::new(60., 0., 20.), rot: DMat3::IDENTITY, id: None }],
+        free: false,
+    };
+    let first = e.propose("claude".into(), 1, add).unwrap()["draft"].as_u64().unwrap();
+    let drafts = e.drafts.ops.clone();
+    let memo = Memo::default();
+    let open = |drafts: Vec<engine::drafts::Draft>| {
+        let mut n = Engine::from_model(e.lib.clone(), e.model.clone());
+        n.drafts.ops = drafts;
+        n.set_validation_memo(Box::new(memo.clone()));
+        n.refresh_drafts();
+        n
+    };
+    let state = |e: &Engine, id: u64| e.drafts.ops.iter().find(|d| d.id == id).unwrap().state.clone();
+
+    // First open checks and remembers; the second finds the same state and stays as it was.
+    assert_eq!(state(&open(drafts.clone()), first), "pending");
+    assert_eq!(memo.0.lock().unwrap().len(), 1);
+    assert_eq!(state(&open(drafts.clone()), first), "pending");
+
+    // A newer draft, from a process that never saw the first, moves #2 onto its brick. Only the
+    // newer draft's parts are checked again, and that is enough to find the clash.
+    let mut later = drafts.iter().find(|d| d.id == first).unwrap().clone();
+    later.id = first + 1;
+    later.commands = vec![Cmd::Move { ids: vec![2], delta: DVec3::new(60., 0., 0.), free: false }];
+    later.allocated.clear();
+    later.fits.clear();
+    later.dependencies.clear();
+    later.refs.clear();
+    later.base = [(2, e.model.parts[&2].content_hash())].into_iter().collect();
+    later.touched = Default::default();
+    later.touched.modified.insert(2);
+    let mut both = drafts.clone();
+    both.push(later);
+    let n = open(both);
+    assert_eq!(state(&n, first), "pending");
+    assert_eq!(state(&n, first + 1), "blocked", "{:?}", n.drafts.ops);
+}

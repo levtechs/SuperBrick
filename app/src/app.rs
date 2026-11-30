@@ -366,12 +366,17 @@ impl State {
                 return;
             }
         }
+        let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "model".into());
         let (tx, rx) = mpsc::channel();
         self.load_rx = Some(rx);
         let ctx = ctx.clone();
+        let lib = self.lib.clone();
         std::thread::spawn(move || {
             let loaded = if crate::project::is_project(&path) {
-                crate::project::load(&path).map(|o| Loaded::Project(Box::new(o)))
+                crate::project::load(&path).map(|mut o| {
+                    o.prepare(lib);
+                    Loaded::Project(Box::new(o))
+                })
             } else {
                 Document::load(&path)
                     .map(|d| Loaded::Ldr(d, path))
@@ -380,7 +385,7 @@ impl State {
             let _ = tx.send(loaded);
             ctx.request_repaint();
         });
-        self.message = "Opening model…".into();
+        self.message = format!("Opening {name}…");
     }
     pub fn save(&mut self, save_as: bool) {
         if let (Some(link), false) = (self.link.as_mut(), save_as) {
@@ -478,21 +483,18 @@ impl State {
         }
     }
     /// Put an opened project into the engine and start following it.
-    pub fn attach_project(&mut self, o: crate::project::Opened, ctx: &egui::Context) -> Result<(), String> {
-        let model = o.model.clone();
-        let drafts = o.drafts.clone();
-        let path = o.path.clone();
+    pub fn attach_project(&mut self, mut o: crate::project::Opened, ctx: &egui::Context) -> Result<(), String> {
+        if o.prepared.is_none() {
+            o.prepare(self.lib.clone());
+        }
+        let mut n = *o.prepared.take().unwrap();
         let rev = self.handle.call(move |e| {
             let rev = e.revision + 1;
-            let mut n = Engine::from_model(e.lib.clone(), model);
-            n.drafts.ops = drafts;
-            n.set_id_reserver(store::Store::id_reserver(path));
             n.revision = rev;
             n.saved_revision = rev;
             for p in n.model.parts.values_mut() {
                 p.revision = rev;
             }
-            n.refresh_drafts();
             *e = n;
             Ok(rev)
         })?;

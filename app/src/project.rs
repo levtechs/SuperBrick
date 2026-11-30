@@ -61,6 +61,20 @@ pub struct Opened {
     pub model: Model,
     pub drafts: Vec<Draft>,
     pub prefs: Vec<(String, Value)>,
+    /// The engine with the drafts replayed and checked, built off the UI thread: with hundreds
+    /// of drafts this takes seconds, and the window must not freeze meanwhile.
+    pub prepared: Option<Box<engine::Engine>>,
+}
+
+impl Opened {
+    pub fn prepare(&mut self, lib: std::sync::Arc<ldraw::Library>) {
+        let mut n = engine::Engine::from_model(lib, self.model.clone());
+        n.drafts.ops = self.drafts.clone();
+        n.set_id_reserver(Store::id_reserver(self.path.clone()));
+        n.set_validation_memo(Store::validation_memo(self.path.clone()));
+        n.refresh_drafts();
+        self.prepared = Some(Box::new(n));
+    }
 }
 
 pub fn load(path: &Path) -> Result<Opened, String> {
@@ -74,7 +88,7 @@ pub fn load(path: &Path) -> Result<Opened, String> {
         .unwrap_or_default()
         .into_iter()
         .collect();
-    Ok(Opened { path: path.to_path_buf(), model, drafts, prefs })
+    Ok(Opened { path: path.to_path_buf(), model, drafts, prefs, prepared: None })
 }
 
 pub struct Link {

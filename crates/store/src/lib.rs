@@ -310,6 +310,12 @@ impl Store {
     pub fn id_reserver(path: PathBuf) -> Box<dyn FnMut() -> Option<(Id, Id)> + Send> {
         Self::id_reserver_sized(path, ID_BLOCK)
     }
+    /// A memo for [`engine::Engine::set_validation_memo`], kept in the project's meta table so a
+    /// project reopened with the same drafts skips the collision check. It opens its own
+    /// connection, so it can live inside the engine; errors just mean "not remembered".
+    pub fn validation_memo(path: PathBuf) -> Box<dyn engine::ValidationMemo> {
+        Box::new(Memo { path, store: None })
+    }
     /// Like [`Store::id_reserver`] with a chosen block size (small for one-shot CLI calls).
     pub fn id_reserver_sized(path: PathBuf, block: u64) -> Box<dyn FnMut() -> Option<(Id, Id)> + Send> {
         let mut store: Option<Store> = None;
@@ -871,5 +877,48 @@ pub fn pid_alive(pid: u32) -> bool {
     #[cfg(not(unix))]
     {
         true
+    }
+}
+
+/// The last [`MEMO_STATES`] states that passed the collision check, newest last, with the parts
+/// checked in each.
+struct Memo {
+    path: PathBuf,
+    store: Option<Store>,
+}
+const MEMO_STATES: usize = 16;
+impl Memo {
+    fn store(&mut self) -> Option<&mut Store> {
+        if self.store.is_none() {
+            self.store = Store::open(&self.path).ok();
+        }
+        self.store.as_mut()
+    }
+}
+type MemoEntries = Vec<(u64, Vec<Id>)>;
+impl engine::ValidationMemo for Memo {
+    fn entries(&mut self) -> MemoEntries {
+        self.store()
+            .and_then(|s| s.meta("validated").ok().flatten())
+            .and_then(|v| serde_json::from_str(&v).ok())
+            .unwrap_or_default()
+    }
+    fn remember(&mut self, state: u64, ids: &[Id]) {
+        let Some(store) = self.store() else { return };
+        let _ = store.write(|tx| {
+            let old: Option<String> = tx
+                .query_row("SELECT value FROM meta WHERE key='validated'", [], |r| r.get(0))
+                .optional()?;
+            let mut entries: MemoEntries = old.and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default();
+            entries.retain(|(fp, _)| *fp != state);
+            entries.push((state, ids.to_vec()));
+            let drop = entries.len().saturating_sub(MEMO_STATES);
+            entries.drain(..drop);
+            tx.execute(
+                "INSERT INTO meta(key,value) VALUES('validated',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                [serde_json::to_string(&entries).unwrap_or_default()],
+            )?;
+            Ok(())
+        });
     }
 }
