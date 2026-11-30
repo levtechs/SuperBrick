@@ -38,6 +38,10 @@ struct Turn {
     angle: f64,
     /// The pieces turned, for when the chunk can no longer be told apart (a loop).
     ids: Vec<Id>,
+    /// Every joint between the turned pieces and the rest when it was straightened: this one,
+    /// and others that turn about the same axis (two hinges side by side). Older records lack it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    cut: Vec<(Id, Id)>,
 }
 
 fn turn_about(axis: DVec3, degrees: f64) -> DMat3 {
@@ -166,6 +170,12 @@ impl Engine {
             }
             // The turn squares b up; turning a's side instead goes the other way.
             let (moving, fixed, angle) = if ids.contains(&j.b) { (j.b, j.a, angle) } else { (j.a, j.b, -angle) };
+            let cut: BTreeSet<(Id, Id)> = graph
+                .joints
+                .iter()
+                .filter(|j| inside.contains(&j.a) && inside.contains(&j.b) && ids.contains(&j.a) != ids.contains(&j.b))
+                .map(|j| (j.a.min(j.b), j.a.max(j.b)))
+                .collect();
             let f = &self.model.parts[&fixed];
             turns.push(Turn {
                 moving,
@@ -174,6 +184,7 @@ impl Engine {
                 point: f.rot.transpose() * (j.point - f.pos),
                 angle,
                 ids: ids.into_iter().collect(),
+                cut: cut.into_iter().collect(),
             });
         }
         // Leave out the turns that make pieces run into each other, the smallest chunk first,
@@ -257,13 +268,17 @@ impl Engine {
                 continue;
             };
             let (axis, pivot) = (f.rot * t.axis, f.rot * t.point + f.pos);
-            // Everything now connected to the turned side, not across this hinge.
+            // Everything now joined to the turned side, without crossing the joints that were cut
+            // when it was straightened (this hinge, and any other on the same axis): pieces
+            // clipped on while straight come along.
+            let mut cut: BTreeSet<(Id, Id)> = t.cut.iter().copied().collect();
+            cut.insert((t.moving.min(t.fixed), t.moving.max(t.fixed)));
             let mut ids = BTreeSet::from([t.moving]);
             let mut queue = VecDeque::from([t.moving]);
             let mut looped = !self.model.parts.contains_key(&t.moving);
             while let Some(a) = queue.pop_front() {
                 for &b in adjacent.get(&a).into_iter().flatten() {
-                    if (a == t.moving && b == t.fixed) || (a == t.fixed && b == t.moving) {
+                    if cut.contains(&(a.min(b), a.max(b))) {
                         continue;
                     }
                     if b == t.fixed {
@@ -275,6 +290,8 @@ impl Engine {
                 }
             }
             if looped {
+                // Something put on since joins the turned side to the fixed one: take the pieces
+                // turned when it was straightened.
                 ids = t.ids.iter().copied().filter(|id| self.model.parts.contains_key(id)).collect();
             }
             self.turn_parts(&ids, axis, -t.angle, pivot);

@@ -155,3 +155,83 @@ fn a_plate_turned_on_one_stud_squares_up_about_that_stud() {
     e.execute(Cmd::Rebend { file: 0 }).unwrap();
     assert!(!same(e.model.parts[&2].rot, DMat3::IDENTITY));
 }
+
+/// Seat `part` on `target` by connector labels, at the ends furthest along `-along`, trying the
+/// connect poses until `part` is joined to every piece in `want`.
+fn seat(e: &mut Engine, part: u64, label: &str, target: u64, target_label: &str, along: DVec3, want: &[u64]) {
+    let ends: connectors::Analysis =
+        serde_json::from_value(connectors::request(&e.model, 0, serde_json::json!({"action":"endpoints"})).unwrap()).unwrap();
+    let end = |p: u64, l: &str| {
+        ends.connectors
+            .iter()
+            .filter(|c| c.part == p && c.label == l)
+            .min_by(|a, b| a.position.dot(along).total_cmp(&b.position.dot(along)))
+            .unwrap_or_else(|| panic!("#{p} has no {l}"))
+            .endpoint()
+    };
+    let (source, to) = (end(part, label), end(target, target_label));
+    let ids: Vec<u64> = e.model.parts.keys().copied().collect();
+    for pose in 0..8 {
+        let mut trial = Engine::from_model(e.lib.clone(), e.model.clone());
+        if trial.execute(Cmd::Connect { ids: ids.clone(), file: 0, source: source.clone(), target: to.clone(), pose }).is_err() {
+            continue;
+        }
+        let joints = connectors::analyze(&trial.model, 0).unwrap().graph.joints;
+        if want.iter().all(|w| joints.iter().any(|j| (j.a, j.b) == (part.min(*w), part.max(*w)))) {
+            e.execute(Cmd::Connect { ids, file: 0, source, target: to, pose }).unwrap();
+            return;
+        }
+    }
+    panic!("could not seat #{part} on {want:?}");
+}
+
+#[test]
+fn a_piece_clipped_on_while_straight_bends_back_even_with_two_hinges_on_one_axis() {
+    // Two hinge bricks side by side on one axis, bases on one plate, tops under another: the
+    // turned side reaches round to the fixed one through the second hinge.
+    let axis = {
+        let one = swung(0.0);
+        let engine::joints::Motion::Revolute { axis } = hinge(&one).motion else { panic!() };
+        if axis.x.abs() > 0.9 { DVec3::X } else { DVec3::Z }
+    };
+    let o = axis * 40.0;
+    let mut e = engine(&format!(
+        "1 4 0 0 0 1 0 0 0 1 0 0 0 1 3937.dat\n1 1 0 0 0 1 0 0 0 1 0 0 0 1 3938.dat\n\
+         1 4 {} 0 {} 1 0 0 0 1 0 0 0 1 3937.dat\n1 1 {} 0 {} 1 0 0 0 1 0 0 0 1 3938.dat\n",
+        o.x, o.z, o.x, o.z
+    ));
+    let plate = |e: &mut Engine, at: DVec3| {
+        e.execute(Cmd::Add {
+            file: 0,
+            parts: vec![PartSpec { name: "3710.dat".into(), color: 2, pos: at, rot: DMat3::IDENTITY, id: None }],
+            free: true,
+        })
+        .unwrap()["ids"][0]
+            .as_u64()
+            .unwrap()
+    };
+    let under = plate(&mut e, DVec3::new(0.0, 300.0, 0.0));
+    seat(&mut e, under, "stud", 1, "anti-stud", axis, &[1, 3]);
+    let j = hinge(&e);
+    e.execute(Cmd::Rotate { ids: vec![2, 4], axis, angle: 40.0, pivot: j.point, free: true }).unwrap();
+    let over = plate(&mut e, DVec3::new(0.0, -300.0, 0.0));
+    seat(&mut e, over, "anti-stud", 2, "stud", axis, &[2, 4]);
+    let bent: Vec<(DMat3, DVec3)> = [2, 4, over].iter().map(|id| (e.model.parts[id].rot, e.model.parts[id].pos)).collect();
+
+    e.execute(Cmd::Unbend { file: 0 }).unwrap();
+    assert!(straight(&e));
+    let added = plate(&mut e, DVec3::new(0.0, -400.0, 0.0));
+    seat(&mut e, added, "anti-stud", over, "stud", axis, &[over]);
+    let rel = |e: &Engine| {
+        let (p, t) = (&e.model.parts[&added], &e.model.parts[&2]);
+        (t.rot.transpose() * p.rot, t.rot.transpose() * (p.pos - t.pos))
+    };
+    let held = rel(&e);
+
+    e.execute(Cmd::Rebend { file: 0 }).unwrap();
+    for (k, id) in [2, 4, over].iter().enumerate() {
+        assert!(same(e.model.parts[id].rot, bent[k].0) && e.model.parts[id].pos.distance(bent[k].1) < 1e-6, "#{id} back where it was");
+    }
+    let now = rel(&e);
+    assert!(same(now.0, held.0) && now.1.distance(held.1) < 1e-6, "the added plate came along: {now:?} vs {held:?}");
+}
