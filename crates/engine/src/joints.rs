@@ -33,15 +33,6 @@ pub struct Joint {
     pub point: DVec3,
     pub motion: Motion,
     pub label: String,
-    /// For a hinge, clip or ball joint: how to turn `b` about `point` to its default pose.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rest: Option<RestTurn>,
-}
-/// A turn about an axis through the joint's point, in degrees.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct RestTurn {
-    pub axis: DVec3,
-    pub angle: f64,
 }
 impl Joint {
     /// Does this bearing admit rotation about the proposed world-space line?
@@ -300,7 +291,6 @@ mod tests {
             motion,
             point: DVec3::new(10., 20., 30.),
             label: format!("joint {id}"),
-            rest: None,
         }
     }
     fn graph(joints: Vec<Joint>) -> JointGraph {

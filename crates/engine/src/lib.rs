@@ -14,6 +14,7 @@ mod rotation_fit;
 pub mod strength;
 pub mod surface;
 pub mod unbend;
+mod dissolve;
 pub mod validation;
 
 use glam::{DMat3, DVec3};
@@ -145,6 +146,11 @@ pub enum Cmd {
         file: usize,
         name: String,
     },
+    /// Take a subbuild instance apart: its pieces go back into the model it sits in, loose,
+    /// where it shows them.
+    DissolveSubbuild {
+        id: Id,
+    },
     /// Turn a subbuild's contents by `rot` and shift them by `offset`, turning every instance
     /// of it back so the model looks the same (see [`Model::flat_frame`]).
     ReframeSubbuild {
@@ -208,6 +214,7 @@ impl Cmd {
             | Cmd::Hide { ids, .. }
             | Cmd::Lock { ids, .. }
             | Cmd::Restep { ids, .. } => ids,
+            Cmd::DissolveSubbuild { id } => std::slice::from_ref(id),
         }
     }
     /// Every existing part a command names: moving ids, connector endpoints, pivots.
@@ -1175,21 +1182,30 @@ impl Engine {
                 changed = users.clone();
                 json!({"file":file,"name":self.model.doc.files[file].name,"from":old,"instances":users})
             }
+            Cmd::DissolveSubbuild { id } => {
+                // The pieces show exactly where the instance showed them: nothing to check.
+                changed = self.dissolve_subbuild(id)?;
+                json!({"ids":changed,"removed":[id]})
+            }
             Cmd::ReframeSubbuild { file, rot, offset } => {
                 // The model looks exactly as before, so there is nothing to check.
                 changed = self.reframe_subbuild(file, rot, offset)?;
                 legal = false;
                 json!({"file":file,"ids":changed})
             }
+            // Both judge clashes themselves, counting only the ones they make: models often
+            // carry a few already, and those must not keep a preview from starting or ending.
             Cmd::Unbend { file } => {
-                changed = self.unbend(file)?;
-                legal = true;
-                json!({"file":file,"ids":changed})
+                let (ids, squared, left_out) = self.unbend(file)?;
+                changed = ids;
+                legal = false;
+                json!({"file":file,"ids":changed,"squared":squared,"left_out":left_out})
             }
             Cmd::Rebend { file } => {
-                changed = self.rebend(file)?;
-                legal = true;
-                json!({"file":file,"ids":changed})
+                let (ids, warnings) = self.rebend(file)?;
+                changed = ids;
+                legal = false;
+                json!({"file":file,"ids":changed,"warnings":warnings})
             }
         };
         for id in &changed {

@@ -97,6 +97,9 @@ pub struct State {
     pub draft_checked: u64,
     /// The generation last seen and since when: a check starts once edits pause.
     pub draft_check_seen: (u64, Instant),
+    /// Subbuilds already turned flat (or left as they were) since the project opened, so an
+    /// undo of that turn sticks when the subbuild is opened again.
+    pub flattened: std::collections::HashSet<String>,
     /// The open `.sb` project, if any.
     pub link: Option<crate::project::Link>,
     /// Preferences as last written, to notice changes.
@@ -307,6 +310,12 @@ impl State {
     /// Opening a subbuild whose pieces mostly sit at an angle turns it so they sit square to
     /// the axes, studs up, for editing; its instances turn back, so the model looks the same.
     pub fn flatten_subbuild(&mut self, file: usize) {
+        let Some(name) = self.snapshot.model.doc.files.get(file).map(|f| f.name.to_lowercase()) else {
+            return;
+        };
+        if !self.flattened.insert(name) {
+            return;
+        }
         let Some((rot, offset)) = self.snapshot.model.flat_frame(file) else {
             return;
         };
@@ -513,6 +522,7 @@ impl State {
         // A check still running belongs to the project before.
         self.draft_check = None;
         self.draft_checked = u64::MAX;
+        self.flattened.clear();
         if o.prepared.is_none() {
             o.prepare(self.lib.clone());
         }
@@ -858,6 +868,7 @@ impl App {
             draft_check: None,
             draft_checked: 0,
             draft_check_seen: (0, Instant::now()),
+            flattened: Default::default(),
             link: None,
             saved_prefs: serde_json::json!({"color": start_color, "recent": start_recent}),
             pending_open: None,
@@ -1617,11 +1628,11 @@ impl eframe::App for App {
             let i = if let Some(i) = self.st.views.iter().position(|v| v.file == file) {
                 i
             } else {
-                let i = self.st.views.len();
                 self.st.views.push(View::new(file));
-                self.st.flatten_subbuild(file);
-                i
+                self.st.views.len() - 1
             };
+            // Once per subbuild per opened project, whether its tab is new or was kept.
+            self.st.flatten_subbuild(file);
             if self.dock.find_tab(&Tab::View(i)).is_none() {
                 if let Some(path) = self.dock.find_tab(&Tab::View(0)) {
                     self.dock

@@ -31,7 +31,7 @@ pub(crate) fn snap(r: DMat3) -> DMat3 {
 }
 
 /// The 24 turns that map the axes onto themselves.
-fn cube_turns() -> Vec<DMat3> {
+pub(crate) fn cube_turns() -> Vec<DMat3> {
     let axes = [DVec3::X, DVec3::Y, DVec3::Z, DVec3::NEG_X, DVec3::NEG_Y, DVec3::NEG_Z];
     let mut out = Vec::new();
     for &x in &axes {

@@ -61,33 +61,44 @@ fn hinges(st: &mut State, ui: &mut egui::Ui) {
     let mut on = unbent;
     let label = "Unbend hinges (preview)";
     let help = if unbent {
-        "Bend every hinge back to where it was. Pieces added while straight fold with the piece they sit on. \
-         This is checked against the whole model again."
+        "Bend everything back to where it was. Pieces added meanwhile turn with the piece they sit on."
     } else {
-        "Turn every hinge here back to its straight position, all along the chain, so pieces are \
-         easier to place. Only clashes inside this subbuild count while it is straight; turn it off to bend back."
+        "Square up every piece that sits at an angle on a hinge, clip, single stud, axle or ball, to the \
+         nearest quarter turn, all along the chain, so pieces are easier to place. A turn that would make this \
+         model's own pieces run into each other is skipped; in a subbuild, the rest of the model doesn't count. \
+         Turn it off to bend everything back."
     };
     if ui.checkbox(&mut on, label).on_hover_text(help).changed() {
         let result = st.handle.command(if on { Cmd::Unbend { file } } else { Cmd::Rebend { file } });
         st.message = match result {
+            Ok(v) if on => {
+                let (n, squared, left) = (
+                    v["ids"].as_array().map_or(0, |a| a.len()),
+                    v["squared"].as_u64().unwrap_or(0) as usize,
+                    v["left_out"].as_u64().unwrap_or(0) as usize,
+                );
+                let skipped = if left > 0 {
+                    format!(" {} left as they are: squaring them would make pieces run into each other.", plural(left, "joint"))
+                } else {
+                    String::new()
+                };
+                format!("Squared up {} ({n} pieces turned).{skipped} Turn the toggle off to bend them back.", plural(squared, "joint"))
+            }
             Ok(v) => {
                 let n = v["ids"].as_array().map_or(0, |a| a.len());
-                if on {
-                    format!("Straightened the hinges: {n} pieces turned. Turn the toggle off to bend them back.")
+                let warnings: Vec<&str> = v["warnings"].as_array().into_iter().flatten().filter_map(|w| w.as_str()).collect();
+                if warnings.is_empty() {
+                    format!("Bent everything back: {n} pieces turned.")
                 } else {
-                    format!("Bent the hinges back: {n} pieces turned.")
+                    format!("Bent everything back: {n} pieces turned. Warning — {}", warnings.join(" · "))
                 }
             }
-            Err(e) if on && file == 0 => format!(
-                "Can't straighten the hinges: the pieces would run into each other ({e}). \
-                 Make the hinged part a subbuild and straighten it there, where only its own pieces count."
-            ),
-            Err(e) if on => format!("Can't straighten the hinges: this subbuild's own pieces would run into each other ({e})."),
-            Err(e) => format!("Can't bend the hinges back yet: {e}. Move what is in the way, then turn the toggle off again."),
+            Err(e) if on => format!("Can't unbend: {e}."),
+            Err(e) => format!("Can't bend back: {e}."),
         };
     }
     if unbent {
-        ui.label(RichText::new("Hinges are straight here, and every instance shows them straight until you bend them back.").weak().small());
+        ui.label(RichText::new("Joints are squared up here, and every copy shows them that way until you bend them back.").weak().small());
     }
 }
 
@@ -478,13 +489,13 @@ fn subbuild(st: &mut State, ui: &mut egui::Ui, parts: &[&Part]) {
         _ => None,
     };
     match instance {
-        Some((_, file)) => instance_section(st, ui, file),
+        Some((p, file)) => instance_section(st, ui, p.id, file),
         None => make_section(st, ui, parts),
     }
 }
 
 /// A selected subbuild instance: rename it, open it for editing.
-fn instance_section(st: &mut State, ui: &mut egui::Ui, file: usize) {
+fn instance_section(st: &mut State, ui: &mut egui::Ui, id: engine::Id, file: usize) {
     let current = st.snapshot.model.doc.files[file].name.clone();
     let key = egui::Id::new(("inspector-rename", file, current.as_str()));
     let mut name = ui.data_mut(|d| d.get_temp::<String>(key)).unwrap_or_else(|| stem(&current).to_string());
@@ -545,6 +556,26 @@ fn instance_section(st: &mut State, ui: &mut egui::Ui, file: usize) {
         if copies > 1 {
             ui.label(RichText::new(plural(copies, "copy")).weak())
                 .on_hover_text(format!("{current} is used {copies} times; editing it changes all of them"));
+        }
+    });
+    row(ui, "", |ui| {
+        let hover = if copies > 1 {
+            format!("Put this copy's pieces back into the model, loose, where they are. The other {} of {current} stay.", plural(copies - 1, "copy"))
+        } else {
+            format!("Put the pieces of {current} back into the model, loose, where they are")
+        };
+        if ui
+            .add(egui::Button::new("⇲ Dissolve subbuild").min_size([field_w, ROW_H].into()))
+            .on_hover_text(hover)
+            .clicked()
+        {
+            match st.handle.command(Cmd::DissolveSubbuild { id }) {
+                Ok(v) => {
+                    let n = v["ids"].as_array().map_or(0, |a| a.len());
+                    st.message = format!("Took {current} apart: {} back in the model (undo to put it back)", plural(n, "piece"));
+                }
+                Err(e) => st.message = format!("Could not take {current} apart: {e}"),
+            }
         }
     });
 }

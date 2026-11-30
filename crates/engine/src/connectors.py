@@ -127,25 +127,6 @@ def mirror_specs(req):
         result.append(dict(name=name,color=part['color'],pos=(pivot+F@(pos-pivot)+F@R@local@offset).tolist(),rot=(F@R@local@A).T.flatten().tolist(),id=None))
         mapping[part['name']]=name
     return dict(parts=result,mapping=mapping)
-def _rest_turn(kind,axis,held):
-    """How to turn part b about the joint's axis so a hinge sits at its connectors' default pose
-    (the LDraw "straight" one, angle 0): {axis, angle (deg)}, or None when it already does or the
-    joint has no default: a clip spins on its bar, and studs, pins, axles and balls turn freely."""
-    bends=[(m,ca,cb) for m,ca,cb in held if m.type=='hinge']
-    if not bends or kind!='rotates' or axis is None:return None
-    m,ca,cb=bends[0]
-    u=np.asarray(axis,float);u=u/np.linalg.norm(u)
-    p=np.cross(u,[1.,0,0] if abs(u[0])<.9 else [0,1.,0]);p/=np.linalg.norm(p)
-    best=None
-    for flip in (np.eye(3),np.diag([1.,-1.,-1.])):
-        q=ca.frame@flip@cb.frame.T@p        # b's connector frame taken onto a's default mate
-        q=q-(q@u)*u
-        if np.linalg.norm(q)<1e-6:continue
-        angle=float(np.degrees(np.arctan2(np.cross(p,q)@u,p@q)))
-        if best is None or abs(angle)<abs(best):best=angle
-    if best is None or abs(best)<.05:return None
-    return dict(axis=u.tolist(),angle=best)
-
 @lru_cache(maxsize=4096)
 def _body(name,rot,pos,uid):
     return physics.Body(physics.get_shape(name),np.array(rot).reshape(3,3).T,np.array(pos),uid=uid)
@@ -465,7 +446,6 @@ def run(req):
         if req['action']=='endpoints':return dict(graph=dict(parts=sorted(roots),joints=[]),connectors=connectors)
         source=req['source'];local=[c for i,(p,b) in enumerate(zip(entries,bodies)) if p['id']==source['part'] and (source.get('leaf') is None or source['leaf']==i) for k,c in enumerate(b.conns) if source.get('index') is None or source['index']==k]
         return dict(destinations=[dict(part=c['part'],leaf=c['leaf'],index=c['index']) for c in connectors if c['part']!=source['part'] and any(snaps.compatible(a,bodies[c['leaf']].conns[c['index']]) for a in local)])
-    held = {}
     order = [] if req['action']=='drag' else sorted(range(len(bodies)), key=lambda i: bodies[i].flo[0])
     for k,i in enumerate(order):
         a=bodies[i]
@@ -477,9 +457,6 @@ def run(req):
             if ms:
                 key=tuple(sorted((entries[i]['id'],entries[j]['id'])))
                 pairs.setdefault(key,[]).extend(ms)
-                if req['action']=='analyze':
-                    first=entries[i]['id']==key[0]
-                    held.setdefault(key,[]).extend((m,a.conns[m.ia],b.conns[m.ib]) if first else (m,b.conns[m.ib],a.conns[m.ia]) for m in ms)
     joints=[]
     for n,((a,b),ms) in enumerate(sorted(pairs.items())):
         kind,axis=snaps.combine_dof(ms)
@@ -491,8 +468,6 @@ def run(req):
         else: continue # unknown/free is not a rigid connection
         joint=dict(id=n+1,a=a,b=b,point=np.asarray(ms[0].point).tolist(),motion=motion,
                    label=' + '.join(sorted(set(m.type for m in ms))))
-        rest=_rest_turn(kind,axis,held.get((a,b),[]))
-        if rest:joint['rest']=rest
         joints.append(joint)
     if req['action']=='analyze':
         connectors=[dict(part=p['id'],leaf=i,index=c,position=x.pos.tolist(),axis=x.axis.tolist(),label=x.label())
