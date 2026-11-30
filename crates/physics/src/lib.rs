@@ -24,6 +24,8 @@ pub const CONNECT_TOL: f64 = 1.6;
 pub const COLLIDE_MIN: f64 = 6.0;
 /// Margin added around an engaged connector when subtracting it from the overlap.
 pub const KEEPOUT: f64 = 0.6;
+/// A stud this close (LDU, along its axis) to its socket's mouth is pressed home.
+pub const HOME_TOL: f64 = 0.1;
 
 /// Per-pixel (min, max) depth over triangles given as image-space (x, y, depth) vertices, NaN
 /// where empty. Same rules as `raster.rasterize`: pixel centres at +0.5, pixel box
@@ -714,7 +716,13 @@ pub fn relation(a: &Body, b: &Body, need_contact: bool) -> Option<Relation> {
     if !rel.contact && need_contact {
         rel.contact = adjacent(&oa, &ob, n);
     }
-    if !links.is_empty() && hard_free == 0 {
+    // A stud sitting exactly at its socket's mouth is pressed home even where the shapes leave no
+    // touching faces outside the stud volumes (a plate on a cone's narrow top).
+    let all_home = links.iter().all(|l| {
+        let female = if l.male_a { b } else { a };
+        (female.anti[l.anti] - l.base).dot(l.dir).abs() <= HOME_TOL
+    });
+    if !links.is_empty() && hard_free == 0 && !all_home {
         // Studs only hold when pressed home: outside the stud volumes the bodies must touch.
         let mut idx = 0;
         for i in 0..n[0] {

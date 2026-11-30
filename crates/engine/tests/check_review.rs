@@ -19,6 +19,20 @@ fn unseated_stud_is_a_conflict() {
 }
 
 #[test]
+fn a_plate_on_a_cone_is_pressed_home_but_a_half_ldu_gap_is_not() {
+    // A cone's top is narrower than the stud volume the seating test cuts away, so the test has
+    // no faces left to find touching; a stud sitting exactly at its socket's mouth is home.
+    for cone in ["4589", "59900"] {
+        let text = format!("0 Cone\n1 4 0 -8 0 1 0 0 0 1 0 0 0 1 3024.dat\n1 1 0 0 0 1 0 0 0 1 0 0 0 1 {cone}.dat\n");
+        let report = checker::check(&model(text.as_bytes()), 0).unwrap();
+        assert_eq!(report.rows.iter().flat_map(|r| &r.hits).count(), 0, "{cone}: {:?}", report.verdict);
+    }
+    let m = model(b"0 Gap\n1 4 0 0 0 1 0 0 0 1 0 0 0 1 3005.dat\n1 1 0 -24.5 0 1 0 0 0 1 0 0 0 1 3005.dat\n");
+    let report = checker::check(&m, 0).unwrap();
+    assert!(report.rows.iter().flat_map(|r| &r.hits).any(|h| h.reason.contains("not pressed home")));
+}
+
+#[test]
 fn bar_in_clip_cone_is_a_link_but_solid_overlap_collides() {
     let m = model(b"0 Bar in cone\n1 6 0 0 0 1 0 0 0 1 0 0 0 1 4599a.dat\n1 6 0 4 10 1 0 0 0 0 -1 0 1 0 4589.dat\n");
     let report = checker::check(&m, 0).unwrap();
