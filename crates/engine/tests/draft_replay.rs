@@ -1,0 +1,95 @@
+//! Replaying an agent's draft stack: fitted rotations settle where they were proposed without
+//! searching again, and a clash between drafts blames the newer one.
+use engine::{Cmd, Engine, PartSpec};
+use glam::{DMat3, DVec3};
+use std::sync::Arc;
+
+fn scene() -> Engine {
+    Engine::new(
+        Arc::new(ldraw::Library::open_default().unwrap()),
+        ldraw::Document::parse(
+            b"0 Draft replay\n1 4 0 0 0 1 0 0 0 1 0 0 0 1 3004.dat\n1 1 0 0 20 1 0 0 0 1 0 0 0 1 3005.dat\n",
+            "replay.ldr",
+        ),
+        None,
+    )
+}
+
+fn rotate_draft(e: &mut Engine) -> u64 {
+    e.observe("claude");
+    let pivot = e.model.parts[&1].pos;
+    let v = e
+        .propose("claude".into(), 1, Cmd::Rotate { ids: vec![1], axis: DVec3::NEG_Y, angle: 90., pivot, free: false })
+        .unwrap();
+    v["draft"].as_u64().unwrap()
+}
+
+#[test]
+fn a_fitted_rotation_replays_from_its_recorded_offset() {
+    let mut e = scene();
+    let id = rotate_draft(&mut e);
+    let draft = e.drafts.ops.iter().find(|d| d.id == id).unwrap().clone();
+    assert_eq!(draft.fits.len(), 1, "the rotation's reseat is recorded");
+    let delta = DVec3::from_array(draft.fits[0].expect("a searched fit"));
+    assert!(delta.length() > 0.0, "this rotation needs reseating");
+    let placed = e.effective_model("claude").parts[&1].clone();
+    assert!((placed.pos - delta).length() < 1e-9, "{:?} vs {delta:?}", placed.pos);
+
+    // Replay uses the record: a recorded offset that differs from what a search would find is
+    // still what the replay applies.
+    let other = [delta.x + 2.0, delta.y, delta.z];
+    e.drafts.ops.iter_mut().find(|d| d.id == id).unwrap().fits = vec![Some(other)];
+    e.forget_effective_model();
+    let replayed = e.effective_model("claude").parts[&1].pos;
+    assert!((replayed - DVec3::from_array(other)).length() < 1e-9, "{replayed:?}");
+
+    // A draft saved before offsets were recorded still replays (with a short search).
+    e.drafts.ops.iter_mut().find(|d| d.id == id).unwrap().fits.clear();
+    e.forget_effective_model();
+    let legacy = e.effective_model("claude").parts[&1].clone();
+    assert_eq!(legacy.pos, placed.pos);
+    assert_eq!(legacy.rot, placed.rot);
+}
+
+#[test]
+fn a_clash_between_drafts_blocks_the_newer_draft() {
+    let mut e = scene();
+    e.observe("claude");
+    // The earlier draft adds a brick beside the model; the clash check names this brick as the
+    // moving side, which used to make the earlier draft take the blame.
+    let first = e
+        .propose(
+            "claude".into(),
+            1,
+            Cmd::Add {
+                file: 0,
+                parts: vec![PartSpec {
+                    name: "3005.dat".into(),
+                    color: 2,
+                    pos: DVec3::new(60., 0., 20.),
+                    rot: DMat3::IDENTITY,
+                    id: None,
+                }],
+                free: false,
+            },
+        )
+        .unwrap()["draft"]
+        .as_u64()
+        .unwrap();
+    // A later draft proposed without seeing the first (another process), so nothing refused it:
+    // it moves #2 onto the new brick.
+    let mut later = e.drafts.ops.iter().find(|d| d.id == first).unwrap().clone();
+    later.id = first + 1;
+    later.commands = vec![Cmd::Move { ids: vec![2], delta: DVec3::new(60., 0., 0.), free: false }];
+    later.allocated.clear();
+    later.fits.clear();
+    later.dependencies.clear();
+    later.refs.clear();
+    later.base = [(2, e.model.parts[&2].content_hash())].into_iter().collect();
+    later.touched = Default::default();
+    later.touched.modified.insert(2);
+    e.load_drafts(vec![later]);
+    let state = |e: &Engine, id: u64| e.drafts.ops.iter().find(|d| d.id == id).unwrap().state.clone();
+    assert_eq!(state(&e, first), "pending", "the earlier, checked draft stays");
+    assert_eq!(state(&e, first + 1), "blocked", "the clashing newer draft is blocked");
+}

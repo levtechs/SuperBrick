@@ -376,7 +376,10 @@ impl Session {
             .and_then(|v| serde_json::from_value(v).ok())
             .unwrap_or_default();
         let all = self.store.load_drafts(&self.branch, false).ok()?;
-        let mut lines = Vec::new();
+        // What the human decided, and what happened to drafts on their own (a stale or blocked
+        // draft is not the human's doing).
+        let mut human = Vec::new();
+        let mut checks = Vec::new();
         let mut list = Vec::new();
         let mut now = told.clone();
         for d in all.iter().filter(|d| d.session == self.user) {
@@ -395,13 +398,20 @@ impl Session {
                 }
             };
             now.insert(key, d.state.clone());
-            lines.push(said);
+            if matches!(d.state.as_str(), "stale" | "blocked") { checks.push(said) } else { human.push(said) }
             list.push(json!({"draft": d.id, "state": d.state, "note": d.note, "reason": d.reason, "label": d.label}));
         }
         if now != told {
             let _ = self.store.set_pref(&scope, "told", &json!(now));
         }
-        (!lines.is_empty()).then(|| (format!("From the human: {}.", lines.join("; ")), json!(list)))
+        let mut text = Vec::new();
+        if !human.is_empty() {
+            text.push(format!("From the human: {}.", human.join("; ")));
+        }
+        if !checks.is_empty() {
+            text.push(format!("Your drafts: {}.", checks.join("; ")));
+        }
+        (!text.is_empty()).then(|| (text.join("\n"), json!(list)))
     }
 }
 

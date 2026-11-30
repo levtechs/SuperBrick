@@ -538,6 +538,14 @@ pub struct Engine {
     replay: Option<std::collections::VecDeque<Id>>,
     /// Draft recording: ids allocated while a draft command runs.
     recorded: Option<Vec<Id>>,
+    /// Draft replay: the reseating offset each fitted rotation settled on when it was proposed
+    /// (None: it undid the previous rotation and searched nothing), so replay never searches.
+    pub(crate) replay_fits: Option<std::collections::VecDeque<Option<[f64; 3]>>>,
+    /// While a draft records: the offsets its fitted rotations settled on.
+    pub(crate) recorded_fits: Option<Vec<Option<[f64; 3]>>>,
+    /// The last effective model built (shared model fingerprint, user, that user's pending
+    /// drafts), so every read does not replay the whole draft stack again.
+    pub(crate) effective_cache: Option<((u64, String, Vec<u64>), Model)>,
     /// Block id source shared between processes (a project file's reserved ranges).
     reserve: Option<Box<dyn FnMut() -> Option<(Id, Id)> + Send>>,
     block_end: Id,
@@ -573,6 +581,9 @@ impl Engine {
             last_rotation: None,
             replay: None,
             recorded: None,
+            replay_fits: None,
+            recorded_fits: None,
+            effective_cache: None,
             reserve: None,
             block_end: Id::MAX,
             read_only: false,
@@ -1441,8 +1452,19 @@ impl Engine {
             let all: Vec<Id> = changed.iter().flat_map(|(_, ids)| ids.iter().copied()).collect();
             if !all.is_empty() {
                 if let Err(reason) = self.validate_changes(&all) {
-                    let moving = self.last_failure.as_ref().and_then(|f| f["collisions"][0]["moving"].as_u64());
-                    let culprit = moving.and_then(|m| changed.iter().rev().find(|(_, ids)| ids.contains(&m)).map(|(i, _)| *i));
+                    // Blame the newest draft that placed either side of the clash: an earlier,
+                    // already checked draft never becomes invalid because of a later one.
+                    let clash = self.last_failure.as_ref().map(|f| &f["collisions"][0]);
+                    let sides: Vec<Id> = clash
+                        .into_iter()
+                        .flat_map(|c| [c["moving"].as_u64(), c["blocker"].as_u64()])
+                        .flatten()
+                        .collect();
+                    let culprit = changed
+                        .iter()
+                        .rev()
+                        .find(|(_, ids)| ids.iter().any(|id| sides.contains(id)))
+                        .map(|(i, _)| *i);
                     if let Some(i) = culprit {
                         self.drafts.ops[i].state = "blocked".into();
                         self.drafts.ops[i].reason = reason;

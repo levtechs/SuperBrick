@@ -100,6 +100,10 @@ pub struct Draft {
     /// Ids allocated inside the commands, in order; replay hands them out again.
     #[serde(default)]
     pub allocated: Vec<Id>,
+    /// The offset each fitted rotation settled on, in order, so replay reuses it instead of
+    /// searching again (None: that rotation searched nothing).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fits: Vec<Option<[f64; 3]>>,
     #[serde(default)]
     pub touched: Touched,
     /// Every part id a command names (moving ids, endpoints, articulation pivots).
@@ -185,6 +189,7 @@ pub struct DraftTx<'a> {
     refs: BTreeSet<Id>,
     commands: Vec<Cmd>,
     allocated: Vec<Id>,
+    fits: Vec<Option<[f64; 3]>>,
     results: Vec<Value>,
 }
 impl DraftTx<'_> {
@@ -245,11 +250,14 @@ impl DraftTx<'_> {
         let before = self.engine.model.clone();
         let rotation = self.engine.last_rotation.clone();
         self.engine.recorded = Some(Vec::new());
+        self.engine.recorded_fits = Some(Vec::new());
         let result = self.engine.apply(cmd.clone());
         let recorded = self.engine.recorded.take().unwrap_or_default();
+        let fits = self.engine.recorded_fits.take().unwrap_or_default();
         match result {
             Ok(value) => {
                 self.allocated.extend(recorded);
+                self.fits.extend(fits);
                 self.refs.extend(refs);
                 self.commands.push(cmd);
                 self.results.push(value.clone());
@@ -294,6 +302,7 @@ impl Engine {
         let next = self.next_id;
         let rotation = self.last_rotation.clone();
         self.replay = Some(op.allocated.iter().copied().collect::<VecDeque<_>>());
+        self.replay_fits = Some(op.fits.iter().copied().collect());
         let mut result = Ok(Value::Null);
         for c in &op.commands {
             result = self.apply(c.clone());
@@ -302,6 +311,7 @@ impl Engine {
             }
         }
         self.replay = None;
+        self.replay_fits = None;
         self.last_rotation = rotation;
         self.next_id = if self.reserve.is_some() {
             next
@@ -343,6 +353,16 @@ impl Engine {
     }
     /// The user's effective model: base plus its pending drafts (failed replays skipped).
     pub fn effective_model(&mut self, session: &str) -> Model {
+        let key = (
+            self.model_fingerprint(),
+            session.to_string(),
+            self.drafts.pending(session).map(|o| o.id).collect::<Vec<_>>(),
+        );
+        if let Some((k, model)) = &self.effective_cache {
+            if *k == key {
+                return model.clone();
+            }
+        }
         let original = self.model.clone();
         let ops: Vec<_> = self.drafts.pending(session).cloned().collect();
         for op in ops {
@@ -351,7 +371,21 @@ impl Engine {
                 self.model = before;
             }
         }
-        std::mem::replace(&mut self.model, original)
+        let effective = std::mem::replace(&mut self.model, original);
+        self.effective_cache = Some((key, effective.clone()));
+        effective
+    }
+    /// Drops the cached effective model (the next read replays the drafts again).
+    pub fn forget_effective_model(&mut self) {
+        self.effective_cache = None;
+    }
+    /// Identifies the shared model's content (text, ids and view flags) for caching.
+    fn model_fingerprint(&self) -> u64 {
+        let mut text = self.model.doc.to_bytes();
+        for (id, p) in &self.model.parts {
+            text.extend_from_slice(format!("|{id}:{}:{}:{}", p.file, p.line, p.flags()).as_bytes());
+        }
+        ldraw::num::fnv1a64(&text)
     }
     /// Run a batch atomically as one draft. With `dry_run` nothing is stored, but the
     /// effective result is still returned for rendering and checks.
@@ -368,13 +402,7 @@ impl Engine {
         }
         self.last_failure = None;
         let original = self.model.clone();
-        let previous: Vec<_> = self.drafts.pending(session).cloned().collect();
-        for op in previous {
-            let before = self.model.clone();
-            if self.apply_draft(&op).is_err() {
-                self.model = before;
-            }
-        }
+        self.model = self.effective_model(session);
         let before = self.model.clone();
         let seen = self.drafts.seen.get(session).cloned().unwrap_or_default();
         let mut tx = DraftTx {
@@ -385,6 +413,7 @@ impl Engine {
             refs: BTreeSet::new(),
             commands: Vec::new(),
             allocated: Vec::new(),
+            fits: Vec::new(),
             results: Vec::new(),
         };
         let out = f(&mut tx);
@@ -394,6 +423,7 @@ impl Engine {
             refs,
             commands,
             allocated,
+            fits,
             results,
             ..
         } = tx;
@@ -415,6 +445,7 @@ impl Engine {
             reason: String::new(),
             files: self.model.doc.files.iter().map(|f| f.name.clone()).collect(),
             allocated: allocated.clone(),
+            fits,
             touched: touched.clone(),
             refs,
             note: String::new(),
