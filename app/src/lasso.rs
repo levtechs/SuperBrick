@@ -156,6 +156,7 @@ mod tests {
                     point: glam::DVec3::ZERO,
                     motion: Motion::Fixed,
                     label: "stud".into(),
+                    rest: None,
                 },
                 Joint {
                     id: 2,
@@ -166,6 +167,7 @@ mod tests {
                         axes: [glam::DVec3::X, glam::DVec3::Y, glam::DVec3::Z],
                     },
                     label: "ball".into(),
+                    rest: None,
                 },
                 Joint {
                     id: 3,
@@ -174,6 +176,7 @@ mod tests {
                     point: glam::DVec3::ZERO,
                     motion: Motion::Fixed,
                     label: "stud".into(),
+                    rest: None,
                 },
             ],
         };

@@ -45,9 +45,50 @@ pub fn show(st: &mut State, ui: &mut egui::Ui) {
         section(ui, "Subbuild");
         subbuild(st, ui, &parts);
     }
+    hinges(st, ui);
     ui.add_space(6.0);
     ui.separator();
     parts_list(st, ui, &ids);
+}
+
+// ---------------------------------------------------------------- hinges
+
+/// The straight-hinges preview for the model or subbuild in the active view.
+fn hinges(st: &mut State, ui: &mut egui::Ui) {
+    let Some(file) = st.views.get(st.active).map(|v| v.file) else { return };
+    let unbent = engine::unbend::is_unbent(&st.snapshot.model, file);
+    section(ui, "Hinges");
+    let mut on = unbent;
+    let label = "Unbend hinges (preview)";
+    let help = if unbent {
+        "Bend every hinge back to where it was. Pieces added while straight fold with the piece they sit on. \
+         This is checked against the whole model again."
+    } else {
+        "Turn every hinge here back to its straight position, all along the chain, so pieces are \
+         easier to place. Only clashes inside this subbuild count while it is straight; turn it off to bend back."
+    };
+    if ui.checkbox(&mut on, label).on_hover_text(help).changed() {
+        let result = st.handle.command(if on { Cmd::Unbend { file } } else { Cmd::Rebend { file } });
+        st.message = match result {
+            Ok(v) => {
+                let n = v["ids"].as_array().map_or(0, |a| a.len());
+                if on {
+                    format!("Straightened the hinges: {n} pieces turned. Turn the toggle off to bend them back.")
+                } else {
+                    format!("Bent the hinges back: {n} pieces turned.")
+                }
+            }
+            Err(e) if on && file == 0 => format!(
+                "Can't straighten the hinges: the pieces would run into each other ({e}). \
+                 Make the hinged part a subbuild and straighten it there, where only its own pieces count."
+            ),
+            Err(e) if on => format!("Can't straighten the hinges: this subbuild's own pieces would run into each other ({e})."),
+            Err(e) => format!("Can't bend the hinges back yet: {e}. Move what is in the way, then turn the toggle off again."),
+        };
+    }
+    if unbent {
+        ui.label(RichText::new("Hinges are straight here, and every instance shows them straight until you bend them back.").weak().small());
+    }
 }
 
 fn empty(st: &mut State, ui: &mut egui::Ui) {

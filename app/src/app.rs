@@ -304,6 +304,18 @@ impl State {
             let _ = tx.send(result);
         });
     }
+    /// Opening a subbuild whose pieces mostly sit at an angle turns it so they sit square to
+    /// the axes, studs up, for editing; its instances turn back, so the model looks the same.
+    pub fn flatten_subbuild(&mut self, file: usize) {
+        let Some((rot, offset)) = self.snapshot.model.flat_frame(file) else {
+            return;
+        };
+        let name = self.snapshot.model.doc.files[file].name.clone();
+        match self.handle.command(Cmd::ReframeSubbuild { file, rot, offset }) {
+            Ok(_) => self.message = format!("Turned {name} so its pieces sit flat for editing; the model looks the same (undo to keep the old angle)"),
+            Err(e) => self.message = format!("Could not turn {name} flat: {e}"),
+        }
+    }
     pub fn command(&mut self, c: Cmd) {
         let result = self.handle.command(c);
         self.value_result(result);
@@ -455,7 +467,15 @@ impl State {
         else {
             return;
         };
-        self.message = match std::fs::write(&path, self.snapshot.model.doc.to_bytes()) {
+        // Straightened hinges are an editing preview: write the model bent as it really is.
+        let bytes = match self.handle.call(|e| e.bent_bytes()) {
+            Ok(b) => b,
+            Err(e) => {
+                self.message = format!("export failed: can't bend the hinges back ({e})");
+                return;
+            }
+        };
+        self.message = match std::fs::write(&path, bytes) {
             Ok(()) => format!("Exported {}", path.display()),
             Err(e) => format!("export failed: {e}"),
         };
@@ -1355,15 +1375,32 @@ impl App {
         if ids.is_empty() {
             return;
         }
+        // A piece held by studs that face sideways or sit at an angle turns about those studs,
+        // so it slides round on the same surface instead of about the world's vertical.
+        let turning = ctx.input(|i| {
+            i.key_pressed(Key::R)
+                || (!i.modifiers.shift
+                    && [Key::ArrowLeft, Key::ArrowRight, Key::ArrowUp, Key::ArrowDown]
+                        .iter()
+                        .any(|k| i.key_pressed(*k)))
+        });
+        let surface = if turning {
+            let held = ids.clone();
+            self.st
+                .handle
+                .call(move |e| Ok(e.stud_surface(&held)))
+                .ok()
+                .flatten()
+                .filter(|s| s.axis.dot(glam::DVec3::NEG_Y) < 0.99)
+        } else {
+            None
+        };
         if ctx.input(|i| i.key_pressed(Key::R)) {
-            let pivot = self.st.snapshot.model.parts[&ids[0]].pos;
-            self.st.command(Cmd::Rotate {
-                ids: ids.clone(),
-                axis: glam::DVec3::NEG_Y,
-                angle: 90.0,
-                pivot,
-                free: false,
-            });
+            let (axis, pivot) = match surface {
+                Some(s) => (s.axis, s.pivot),
+                None => (glam::DVec3::NEG_Y, self.st.snapshot.model.parts[&ids[0]].pos),
+            };
+            self.st.command(Cmd::Rotate { ids: ids.clone(), axis, angle: 90.0, pivot, free: false });
         }
         if self.st.tool == Tool::Hinge || self.st.views.iter().any(|v| v.is_placing()) {
             return;
@@ -1407,10 +1444,19 @@ impl App {
                             .map(|id| self.st.snapshot.model.parts[id].pos)
                             .sum::<glam::DVec3>()
                             / ids.len() as f64;
-                        let axis = if matches!(key, Key::ArrowLeft | Key::ArrowRight) {
-                            glam::DVec3::NEG_Y
-                        } else {
-                            horizontal
+                        let (axis, pivot) = match (surface, matches!(key, Key::ArrowLeft | Key::ArrowRight)) {
+                            (None, true) => (glam::DVec3::NEG_Y, pivot),
+                            (None, false) => (horizontal, pivot),
+                            (Some(s), true) => (s.axis, s.pivot),
+                            // Tip it about the surface direction nearest the screen's horizontal.
+                            (Some(s), false) => {
+                                let across = s
+                                    .across
+                                    .into_iter()
+                                    .max_by(|a, b| a.dot(horizontal).abs().total_cmp(&b.dot(horizontal).abs()))
+                                    .unwrap_or(horizontal);
+                                (across * across.dot(horizontal).signum(), pivot)
+                            }
                         };
                         let sign = if matches!(key, Key::ArrowLeft | Key::ArrowDown) {
                             -1.0
@@ -1573,6 +1619,7 @@ impl eframe::App for App {
             } else {
                 let i = self.st.views.len();
                 self.st.views.push(View::new(file));
+                self.st.flatten_subbuild(file);
                 i
             };
             if self.dock.find_tab(&Tab::View(i)).is_none() {

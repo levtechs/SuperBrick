@@ -4,6 +4,7 @@ pub mod availability;
 pub mod checker;
 pub mod connectors;
 pub mod drafts;
+pub mod flatten;
 pub mod inventory;
 pub mod joints;
 pub mod placement;
@@ -11,6 +12,8 @@ pub use placement::{PlacementSolution, PreparedPlacement};
 pub mod presentation;
 mod rotation_fit;
 pub mod strength;
+pub mod surface;
+pub mod unbend;
 pub mod validation;
 
 use glam::{DMat3, DVec3};
@@ -142,6 +145,22 @@ pub enum Cmd {
         file: usize,
         name: String,
     },
+    /// Turn a subbuild's contents by `rot` and shift them by `offset`, turning every instance
+    /// of it back so the model looks the same (see [`Model::flat_frame`]).
+    ReframeSubbuild {
+        file: usize,
+        rot: DMat3,
+        offset: DVec3,
+    },
+    /// Straighten every hinge, clip and ball joint in a model file for easier placing,
+    /// remembering how to bend them back; only clashes inside that file count.
+    Unbend {
+        file: usize,
+    },
+    /// Bend back what [`Cmd::Unbend`] straightened, pieces added since included.
+    Rebend {
+        file: usize,
+    },
     Select {
         ids: Vec<Id>,
     },
@@ -167,7 +186,12 @@ pub enum Cmd {
 impl Cmd {
     pub fn ids(&self) -> &[Id] {
         match self {
-            Cmd::Add { .. } | Cmd::Step { .. } | Cmd::RenameSubbuild { .. } => &[],
+            Cmd::Add { .. }
+            | Cmd::Step { .. }
+            | Cmd::RenameSubbuild { .. }
+            | Cmd::ReframeSubbuild { .. }
+            | Cmd::Unbend { .. }
+            | Cmd::Rebend { .. } => &[],
             Cmd::Snap { ids, .. }
             | Cmd::Mirror { ids, .. }
             | Cmd::Connect { ids, .. }
@@ -1151,6 +1175,22 @@ impl Engine {
                 changed = users.clone();
                 json!({"file":file,"name":self.model.doc.files[file].name,"from":old,"instances":users})
             }
+            Cmd::ReframeSubbuild { file, rot, offset } => {
+                // The model looks exactly as before, so there is nothing to check.
+                changed = self.reframe_subbuild(file, rot, offset)?;
+                legal = false;
+                json!({"file":file,"ids":changed})
+            }
+            Cmd::Unbend { file } => {
+                changed = self.unbend(file)?;
+                legal = true;
+                json!({"file":file,"ids":changed})
+            }
+            Cmd::Rebend { file } => {
+                changed = self.rebend(file)?;
+                legal = true;
+                json!({"file":file,"ids":changed})
+            }
         };
         for id in &changed {
             if let Some(p) = self.model.parts.get_mut(id) {
@@ -1364,9 +1404,23 @@ impl Engine {
             .iter()
             .filter_map(|id| self.model.parts.get(id).map(|p| (0, p.file, p.line)))
             .collect();
+        // An unbent subbuild is a preview of its own pieces: they may clash only with each other,
+        // never with what is around an instance of it.
+        let unbent: BTreeSet<usize> =
+            (0..self.model.doc.files.len()).filter(|&f| self.unbent_line(f).is_some()).collect();
         // Check every world instance, not just the edited submodel's local geometry.
         for file in 0..self.model.doc.files.len() {
             let flat = self.model.flat(file);
+            let preview: Vec<Option<&[(usize, usize, usize)]>> = flat
+                .iter()
+                .map(|p| {
+                    let into = |k: usize| p.ancestors.get(k + 1).map_or(p.src, |a| *a);
+                    (0..p.ancestors.len())
+                        .find(|&k| into(k).0 == 0 && unbent.contains(&into(k).1))
+                        .map(|k| &p.ancestors[..=k])
+                })
+                .collect();
+            let counts = |a: usize, b: usize| preview[a] == preview[b];
             let affected: Vec<_> = flat
                 .iter()
                 .map(|p| {
@@ -1381,7 +1435,7 @@ impl Engine {
             let clashes: Vec<Clash> = match checker::check(&self.model, file) {
                 Ok(report) => report
                     .hits()
-                    .filter(|(a, b, h)| h.kind == "collision" && (affected[*a] || affected[*b]))
+                    .filter(|(a, b, h)| h.kind == "collision" && (affected[*a] || affected[*b]) && counts(*a, *b))
                     .map(|(a, b, h)| {
                         let (push, depth) = h.separation();
                         let bounds = h.bounds.unwrap_or_default();
@@ -1398,7 +1452,9 @@ impl Engine {
                     report
                         .pairs
                         .iter()
-                        .filter(|p| p.overlap >= physics::COLLIDE_MIN && (affected[p.a] || affected[p.b]))
+                        .filter(|p| {
+                            p.overlap >= physics::COLLIDE_MIN && (affected[p.a] || affected[p.b]) && counts(p.a, p.b)
+                        })
                         .map(|p| {
                             let (m, b) = if affected[p.a] { (p.a, p.b) } else { (p.b, p.a) };
                             let (push, depth) = p.separation(centre(m), centre(b));
