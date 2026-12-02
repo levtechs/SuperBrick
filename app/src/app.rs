@@ -432,13 +432,18 @@ impl State {
                 .and_then(Path::file_stem)
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "model".into());
-            let Some(path) = rfd::FileDialog::new()
-                .add_filter("SuperBrick project", &["sb"])
-                .add_filter("LDraw", &["ldr", "mpd"])
-                .set_file_name(format!("{stem}.sb"))
-                .save_file()
-            else {
-                return;
+            let path = match crate::dialogs::save_file(
+                rfd::FileDialog::new()
+                    .add_filter("SuperBrick project", &["sb"])
+                    .add_filter("LDraw", &["ldr", "mpd"])
+                    .set_file_name(format!("{stem}.sb")),
+            ) {
+                Ok(Some(p)) => p,
+                Ok(None) => return,
+                Err(e) => {
+                    self.message = e;
+                    return;
+                }
             };
             if crate::project::is_project(&path) {
                 if path.exists() {
@@ -473,12 +478,17 @@ impl State {
     /// Write the current model as plain LDraw (the project keeps working on its own copy).
     pub fn export_ldraw(&mut self) {
         let mpd = self.snapshot.model.doc.mpd || self.snapshot.model.doc.files.len() > 1;
-        let Some(path) = rfd::FileDialog::new()
-            .add_filter("LDraw", &["ldr", "mpd"])
-            .set_file_name(if mpd { "model.mpd" } else { "model.ldr" })
-            .save_file()
-        else {
-            return;
+        let path = match crate::dialogs::save_file(
+            rfd::FileDialog::new()
+                .add_filter("LDraw", &["ldr", "mpd"])
+                .set_file_name(if mpd { "model.mpd" } else { "model.ldr" }),
+        ) {
+            Ok(Some(p)) => p,
+            Ok(None) => return,
+            Err(e) => {
+                self.message = e;
+                return;
+            }
         };
         // Straightened hinges are an editing preview: write the model bent as it really is.
         let bytes = match self.handle.call(|e| e.bent_bytes()) {

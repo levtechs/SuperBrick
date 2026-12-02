@@ -6,6 +6,7 @@
 mod app;
 mod autosave;
 mod brand;
+mod dialogs;
 mod home;
 mod inspector;
 mod interaction;
@@ -95,6 +96,7 @@ fn parse_args() -> Args {
 }
 
 fn main() -> eframe::Result {
+    dialogs::log_panics();
     let argv: Vec<String> = std::env::args().skip(1).collect();
     if ops::front::handles(&argv) {
         std::process::exit(ops::front::run(&argv));

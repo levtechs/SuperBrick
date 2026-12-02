@@ -345,8 +345,19 @@ fn recent_card(ui: &mut egui::Ui, home: &mut Home, r: &Recent, size: Vec2) -> Op
 /// File-menu dialogs, shared by the toolbar and the start page.
 impl State {
     pub fn new_project_dialog(&mut self, ctx: &egui::Context) {
-        if let Some(p) = rfd::FileDialog::new().add_filter("SuperBrick project", &["sb"]).set_file_name("my-project.sb").save_file() {
-            let title = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let picked = crate::dialogs::save_file(
+            rfd::FileDialog::new()
+                .add_filter("SuperBrick project", &["sb"])
+                .set_file_name("my-project.sb"),
+        );
+        if let Err(e) = &picked {
+            self.message = e.clone();
+        }
+        if let Ok(Some(p)) = picked {
+            let title = p
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
             match ops::create_project(&p, &title, None) {
                 Ok(()) => {
                     // Made in the app: it belongs under Recent.
@@ -358,17 +369,23 @@ impl State {
         }
     }
     pub fn open_dialog(&mut self, ctx: &egui::Context) {
-        if let Some(p) = rfd::FileDialog::new().add_filter("Models", &["sb", "ldr", "mpd"]).pick_file() {
-            self.open(p, ctx);
+        match crate::dialogs::pick_file(
+            rfd::FileDialog::new().add_filter("Models", &["sb", "ldr", "mpd"]),
+        ) {
+            Ok(Some(p)) => self.open(p, ctx),
+            Ok(None) => {}
+            Err(e) => self.message = e,
         }
     }
     pub fn recover_dialog(&mut self, ctx: &egui::Context) {
-        if let Some(path) = rfd::FileDialog::new()
-            .set_directory(crate::autosave::directory())
-            .add_filter("Recovery model", &["ldr", "mpd"])
-            .pick_file()
-        {
-            self.open(path, ctx);
+        match crate::dialogs::pick_file(
+            rfd::FileDialog::new()
+                .set_directory(crate::autosave::directory())
+                .add_filter("Recovery model", &["ldr", "mpd"]),
+        ) {
+            Ok(Some(path)) => self.open(path, ctx),
+            Ok(None) => {}
+            Err(e) => self.message = e,
         }
     }
 }

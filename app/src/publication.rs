@@ -499,14 +499,24 @@ pub fn ui(st: &mut State, ui: &mut egui::Ui, kind: Kind) {
     }
     if let Some(out) = &panel.output {
         if panel.result.is_some() && ui.button("Export / save a copy…").clicked() {
-            if let Some(parent) = rfd::FileDialog::new()
-                .set_title("Export generated images / instruction document")
-                .pick_folder()
-            {
-                panel.message = match export_bundle(out, &parent, kind) {
-                    Ok(path) => format!("Exported to {}", path.display()),
-                    Err(e) => format!("Export failed: {e}"),
-                };
+            let mut dialog =
+                rfd::FileDialog::new().set_title("Export generated images / instruction document");
+            // Start next to the project, not wherever the last dialog happened to be.
+            if let Some(dir) = st.snapshot.model.path.as_deref().and_then(Path::parent) {
+                dialog = dialog.set_directory(dir);
+            }
+            match crate::dialogs::pick_folder(dialog) {
+                Ok(Some(parent)) => {
+                    panel.message = match export_bundle(out, &parent, kind) {
+                        Ok(path) => {
+                            let _ = Command::new("open").arg(&path).spawn();
+                            format!("Exported to {}", path.display())
+                        }
+                        Err(e) => format!("Export failed: {e}"),
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => panel.message = format!("{e} The images are still in {}.", out.display()),
             }
         }
         if kind == Kind::Instructions

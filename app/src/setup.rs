@@ -198,7 +198,7 @@ impl eframe::App for Setup {
                         self.start(&ctx, library_task());
                     }
                     if ui.add_enabled(ready, egui::Button::new("Use a library file…").min_size(egui::vec2(160.0, 32.0))).on_hover_text("An LDraw complete.zip, or LeoCAD's library.bin").clicked() {
-                        if let Some(file) = rfd::FileDialog::new().add_filter("LDraw library", &["zip", "bin"]).pick_file() {
+                        if let Ok(Some(file)) = crate::dialogs::pick_file(rfd::FileDialog::new().add_filter("LDraw library", &["zip", "bin"])) {
                             self.start(&ctx, copy_library_task(file));
                         }
                     }
