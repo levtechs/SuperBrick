@@ -1682,7 +1682,12 @@ impl eframe::App for App {
             };
             // Once per subbuild per opened project, whether its tab is new or was kept.
             self.st.flatten_subbuild(file);
-            if self.dock.find_tab(&Tab::View(i)).is_none() {
+            if let Some(path) = self.dock.find_tab(&Tab::View(i)) {
+                // Already open, maybe behind another tab: bring it to the front.
+                let _ = self.dock.set_active_tab(path);
+                self.dock.set_focused_node_and_surface(path.node_path());
+                self.st.active = i;
+            } else {
                 if let Some(path) = self.dock.find_tab(&Tab::View(0)) {
                     self.dock
                         .main_surface_mut()

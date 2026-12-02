@@ -680,6 +680,14 @@ enum TreeAction {
 fn tree_row(ui: &mut egui::Ui, n: &Node, top: bool, selected: &[u64], action: &mut Option<TreeAction>) {
     let id = ui.make_persistent_id(("subbuild-tree", n.file, top, &n.ids));
     let header = |ui: &mut egui::Ui, action: &mut Option<TreeAction>| {
+        // The edit button leads the row, after the open/close arrow or its indent.
+        if ui
+            .small_button("✏")
+            .on_hover_text(format!("Open {} in its own view", n.name))
+            .clicked()
+        {
+            *action = Some(TreeAction::Open(n.file));
+        }
         let all = top && n.ids.iter().all(|i| selected.contains(i));
         let mut text = RichText::new(&n.name);
         if all && !selected.is_empty() {
@@ -716,13 +724,6 @@ fn tree_row(ui: &mut egui::Ui, n: &Node, top: bool, selected: &[u64], action: &m
             } else {
                 group
             }));
-        }
-        if ui
-            .small_button("✏")
-            .on_hover_text(format!("Open {} in its own view", n.name))
-            .clicked()
-        {
-            *action = Some(TreeAction::Open(n.file));
         }
     };
     if n.children.is_empty() {
