@@ -2430,6 +2430,7 @@ dependencies = [
  "glam",
  "ldraw",
  "libc",
+ "miniz_oxide 0.8.9",
  "png",
  "render",
  "search",

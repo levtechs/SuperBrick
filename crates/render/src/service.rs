@@ -690,6 +690,21 @@ impl RenderService {
 
     /// A `px`-square picture of one part in `color`, three-quarter view (the parts-panel recipe).
     pub fn thumbnail(&self, lib: &Library, part: &str, color: Color, px: u32) -> Result<RgbaImage, String> {
+        self.thumbnail_with(lib, part, color, px, &RenderOptions::default())
+    }
+
+    /// [`thumbnail`](Self::thumbnail) on a plain sRGB background, for printed pages.
+    pub fn thumbnail_on(&self, lib: &Library, part: &str, color: Color, px: u32, rgb: [u8; 3]) -> Result<RgbaImage, String> {
+        // The clear colour is linear; turn the sRGB bytes back into linear light.
+        let lin = |c: u8| {
+            let c = c as f64 / 255.0;
+            if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+        };
+        let background = wgpu::Color { r: lin(rgb[0]), g: lin(rgb[1]), b: lin(rgb[2]), a: 1.0 };
+        self.thumbnail_with(lib, part, color, px, &RenderOptions { background, ..RenderOptions::default() })
+    }
+
+    fn thumbnail_with(&self, lib: &Library, part: &str, color: Color, px: u32, opts: &RenderOptions) -> Result<RgbaImage, String> {
         let p = FlatPart {
             name: part.to_string(),
             color,
@@ -702,7 +717,7 @@ impl RenderService {
             ancestors: Vec::new(),
         };
         let size = (px, px);
-        self.render_framed(lib, &[p], &[], size, &RenderOptions::default(), |f| {
+        self.render_framed(lib, &[p], &[], size, opts, |f| {
             vec![Panel { camera: Camera::framing(f.bounds.0, f.bounds.1, 1.0), rect: Rect::full(size) }]
         })
     }

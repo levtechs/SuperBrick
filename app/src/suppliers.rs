@@ -18,6 +18,18 @@ pub struct Panel {
     allow_unresolved: bool,
     status: String,
     last_export: Option<PathBuf>,
+    /// A parts-list PDF being drawn on a worker thread.
+    document: Option<mpsc::Receiver<DocumentEvent>>,
+    document_progress: (usize, usize),
+    /// Whether the PDF lists pieces no one can see from outside on pages of their own.
+    separate_hidden: bool,
+    /// The PDF worker is still looking for hidden pieces (not drawing yet).
+    finding_hidden: bool,
+}
+enum DocumentEvent {
+    Finding(usize, usize),
+    Progress(usize, usize),
+    Done(Result<PathBuf, String>),
 }
 #[derive(Clone, Copy)]
 struct Supplier {
@@ -168,7 +180,22 @@ impl Panel {
                 ui.ctx().copy_text(self.inventory.upload_csv());
                 self.status = "Copied inventory CSV (LDraw colour IDs).".into();
             }
+            if ui
+                .add_enabled(
+                    ready && self.inventory.pieces > 0 && self.document.is_none(),
+                    egui::Button::new("Export parts list (PDF)…"),
+                )
+                .on_hover_text("A printable document: every part and colour as a picture with its quantity, name, colour and part number")
+                .clicked()
+            {
+                self.export_document(st, ui);
+            }
+            ui.checkbox(&mut self.separate_hidden, "Separate invisible parts").on_hover_text(
+                "Look at the model from every side and list the pieces no one can see from outside at the end of the PDF, \
+                 where their colour doesn't matter. Openings narrower than 1 LDU (0.4 mm) don't count.",
+            );
         });
+        self.document_tick(ui);
         if !self.status.is_empty() {
             ui.label(&self.status);
         }
@@ -260,12 +287,17 @@ impl Panel {
         if let Some(dir) = st.snapshot.model.path.as_deref().and_then(Path::parent) {
             dialog = dialog.set_directory(dir);
         }
-        let Some(path) = dialog
-            .set_file_name(filename)
-            .add_filter("Parts inventory", &[ext])
-            .save_file()
-        else {
-            return;
+        let path = match crate::dialogs::save_file(
+            dialog
+                .set_file_name(filename)
+                .add_filter("Parts inventory", &[ext]),
+        ) {
+            Ok(Some(p)) => p,
+            Ok(None) => return,
+            Err(e) => {
+                self.status = e;
+                return;
+            }
         };
         if self.loaded != Some(st.handle.snapshot().revision) {
             self.status="Build changed while choosing the export file. Inventory will refresh; please export again.".into();
@@ -313,7 +345,208 @@ impl Panel {
         }
     }
 }
+/// Splits each lot into the pieces that show and those `hidden` marks (per piece of `flat`,
+/// the main build flattened the way the inventory counts it). Lots left empty are dropped.
+fn split_hidden(
+    items: Vec<ops::partsdoc::Item>,
+    flat: &[ldraw::model::FlatPart],
+    hidden: &[bool],
+) -> (Vec<ops::partsdoc::Item>, Vec<ops::partsdoc::Item>) {
+    let mut counts: HashMap<(String, i32), usize> = HashMap::new();
+    for (p, &h) in flat.iter().zip(hidden) {
+        if h {
+            *counts.entry((ldraw::norm(&p.name), p.color.0)).or_default() += 1;
+        }
+    }
+    let (mut seen, mut inside) = (Vec::new(), Vec::new());
+    for it in items {
+        let n = counts
+            .get(&(it.part.clone(), it.color))
+            .copied()
+            .unwrap_or(0)
+            .min(it.quantity);
+        if n > 0 {
+            inside.push(ops::partsdoc::Item {
+                quantity: n,
+                ..it.clone()
+            });
+        }
+        if it.quantity > n {
+            seen.push(ops::partsdoc::Item {
+                quantity: it.quantity - n,
+                ..it
+            });
+        }
+    }
+    (seen, inside)
+}
 impl Panel {
+    fn export_document(&mut self, st: &State, ui: &egui::Ui) {
+        let model_path = st.snapshot.model.path.clone();
+        let stem = model_path
+            .as_deref()
+            .and_then(Path::file_stem)
+            .and_then(|s| s.to_str())
+            .unwrap_or("build")
+            .to_string();
+        let mut dialog = rfd::FileDialog::new();
+        if let Some(dir) = model_path.as_deref().and_then(Path::parent) {
+            dialog = dialog.set_directory(dir);
+        }
+        let path = match crate::dialogs::save_file(
+            dialog
+                .set_file_name(format!("{stem} parts list.pdf"))
+                .add_filter("PDF document", &["pdf"]),
+        ) {
+            Ok(Some(p)) => p,
+            Ok(None) => return,
+            Err(e) => {
+                self.status = e;
+                return;
+            }
+        };
+        let items: Vec<ops::partsdoc::Item> = self
+            .inventory
+            .lots
+            .iter()
+            .map(|lot| {
+                let name = self
+                    .names
+                    .get(&lot.part)
+                    .and_then(|i| st.search.as_ref()?.cat.parts.get(*i))
+                    .map(|p| p.clean_desc().to_string())
+                    .filter(|d| !d.starts_with("Moved to"))
+                    .unwrap_or_else(|| {
+                        // A renumbered part's own header only says "Moved to …"; name it after the part it became.
+                        let part = st.lib.canonical_part(&lot.part);
+                        st.lib
+                            .description(&part)
+                            .trim_start_matches(['~', '=', '_', '|'])
+                            .trim()
+                            .to_string()
+                    });
+                let colour = st.lib.colors.by_code.get(&lot.color);
+                ops::partsdoc::Item {
+                    part: lot.part.clone(),
+                    color: lot.color,
+                    quantity: lot.quantity,
+                    name: if name.is_empty() {
+                        lot.part.trim_end_matches(".dat").to_string()
+                    } else {
+                        name
+                    },
+                    color_name: colour
+                        .map(|c| c.name.replace('_', " "))
+                        .unwrap_or_else(|| format!("Colour {}", lot.color)),
+                    rgb: colour.map(|c| c.rgb).unwrap_or([128, 128, 128]),
+                }
+            })
+            .collect();
+        let subtitle = format!(
+            "{} pieces · {} part/colour lots · {} distinct parts · whole main build with every subbuild copy",
+            self.inventory.pieces,
+            self.inventory.lots.len(),
+            self.inventory.unique_parts()
+        );
+        let lib = st.lib.clone();
+        let ctx = ui.ctx().clone();
+        let (tx, rx) = mpsc::channel();
+        self.document = Some(rx);
+        self.document_progress = (0, items.len());
+        self.status.clear();
+        let separate = self.separate_hidden;
+        self.finding_hidden = separate;
+        let flat = if separate {
+            st.snapshot
+                .model
+                .doc
+                .main_index()
+                .map(|root| st.snapshot.model.flat(root))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        std::thread::Builder::new()
+            .name("sb-parts-list".into())
+            .spawn(move || {
+                let progress = |done, total| {
+                    let _ = tx.send(DocumentEvent::Progress(done, total));
+                    ctx.request_repaint();
+                };
+                let mut items = items;
+                let mut subtitle = subtitle;
+                let mut hidden_items = Vec::new();
+                if separate {
+                    let finding = |done, total| {
+                        let _ = tx.send(DocumentEvent::Finding(done, total));
+                        ctx.request_repaint();
+                    };
+                    match ops::hidden::hidden(&lib, &flat, &finding) {
+                        Ok(hidden) => {
+                            (items, hidden_items) = split_hidden(items, &flat, &hidden);
+                            let n: usize = hidden_items.iter().map(|it| it.quantity).sum();
+                            subtitle.push_str(&format!(" · {n} hidden inside, listed at the end"));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(DocumentEvent::Done(Err(format!(
+                                "couldn't look for hidden pieces: {e}"
+                            ))));
+                            ctx.request_repaint();
+                            return;
+                        }
+                    }
+                }
+                let result =
+                    ops::partsdoc::pdf(&lib, &stem, &subtitle, &items, &hidden_items, &progress)
+                        .and_then(|bytes| {
+                            write_export(&path, model_path.as_deref(), &bytes).map(|()| path)
+                        });
+                let _ = tx.send(DocumentEvent::Done(result));
+                ctx.request_repaint();
+            })
+            .ok();
+    }
+    fn document_tick(&mut self, ui: &mut egui::Ui) {
+        let Some(rx) = &self.document else { return };
+        let mut done = None;
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                DocumentEvent::Finding(n, total) => {
+                    self.finding_hidden = true;
+                    self.document_progress = (n, total);
+                }
+                DocumentEvent::Progress(n, total) => {
+                    self.finding_hidden = false;
+                    self.document_progress = (n, total);
+                }
+                DocumentEvent::Done(r) => done = Some(r),
+            }
+        }
+        match done {
+            Some(Ok(path)) => {
+                self.document = None;
+                self.status = format!("Saved the parts list to {}.", path.display());
+                let _ = std::process::Command::new("open").arg(&path).spawn();
+                self.last_export = Some(path);
+            }
+            Some(Err(e)) => {
+                self.document = None;
+                self.status = format!("Parts list failed: {e}");
+            }
+            None => {
+                let (n, total) = self.document_progress;
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    if self.finding_hidden {
+                        let pct = if total == 0 { 0 } else { n * 100 / total };
+                        ui.label(format!("Looking for hidden pieces… {pct}%"));
+                    } else {
+                        ui.label(format!("Drawing parts {n} of {total}…"));
+                    }
+                });
+            }
+        }
+    }
     fn export_pab(&mut self, path: &Path, st: &State, s: Supplier, ui: &egui::Ui) {
         let Some(sets) = search::sets::Sets::get() else {
             self.status = "Element-ID table (sets.bin) is not installed; cannot build a Pick a Brick list.".into();

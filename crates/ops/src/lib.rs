@@ -8,7 +8,9 @@
 pub mod args;
 pub mod cost;
 pub mod front;
+pub mod hidden;
 pub mod overlay;
+pub mod partsdoc;
 pub mod planner;
 pub mod recent;
 pub mod shots;
