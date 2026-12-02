@@ -5,17 +5,49 @@
 //! the spot, without a crash report. Open panels here read the `URLs` list instead
 //! (`pick_files` / `pick_folders`), and every call, saving too, is caught, so a dialog that fails
 //! becomes a message instead of a crash.
+//!
+//! The usual reason a panel fails is that SuperBrick was reinstalled while open and its old
+//! bundle deleted: macOS then cannot resolve the running app's path, its open/save panel
+//! service quits at once, and `+[NSSavePanel savePanel]` returns nil. That case is checked
+//! first, and the message says to restart.
 use std::io::Write;
 use std::path::PathBuf;
 
+/// The message when this process's executable is gone from disk.
+pub const REPLACED: &str = "SuperBrick was updated or moved while it was open, so macOS won't show file dialogs for it any more. Save your work, quit SuperBrick and open it again.";
+
+/// Whether the file this process runs from was deleted (an update replaced the app while it
+/// was open). Asks the kernel the way macOS's privacy service does; the launch path from
+/// `current_exe` would name the new copy instead.
+pub fn replaced_on_disk() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let mut buf = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+        // SAFETY: the buffer is as large as the size passed in.
+        let n = unsafe { libc::proc_pidpath(libc::getpid(), buf.as_mut_ptr().cast(), buf.len() as u32) };
+        n <= 0
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
 fn guarded<T>(f: impl FnOnce() -> Option<T>) -> Result<Option<T>, String> {
+    if replaced_on_disk() {
+        return Err(REPLACED.into());
+    }
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|payload| {
         let text = payload
             .downcast_ref::<&str>()
             .map(|s| s.to_string())
             .or_else(|| payload.downcast_ref::<String>().cloned())
             .unwrap_or_else(|| "unknown error".into());
-        format!("The macOS file dialog failed ({text}).")
+        if replaced_on_disk() {
+            REPLACED.into()
+        } else {
+            format!("The macOS file dialog failed ({text}).")
+        }
     })
 }
 

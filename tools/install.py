@@ -190,17 +190,82 @@ def build_app(root, binary, share, folder, python=None, register=True, version="
     with open(contents / "Info.plist", "wb") as f:
         plistlib.dump(info, f)
     subprocess.run(["codesign", "--force", "--deep", "--sign", "-", str(staging)], check=True)
+    lsregister = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+    old = None
     if target.exists():
         old = staging.parent / "old.app"
         os.replace(target, old)
     os.replace(staging, target)
+    if old is not None:
+        old = keep_replaced(old, staging.parent.parent)
+        if old is not None and register and os.path.exists(lsregister):
+            subprocess.run([lsregister, "-u", str(old)], check=False, stderr=subprocess.DEVNULL)
     shutil.rmtree(staging.parent, ignore_errors=True)
+    prune_replaced()
     if not register:
         return target
-    lsregister = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
     if os.path.exists(lsregister):
         subprocess.run([lsregister, "-f", str(target)], check=False)
     return target
+
+
+def replaced_folder():
+    """Where bundles that an install replaced wait until nothing runs from them."""
+    base = os.environ.get("SB_CACHE_DIR") or os.path.expanduser("~/Library/Caches/SuperBrick")
+    return Path(base) / "replaced-apps"
+
+
+def keep_replaced(old, fallback):
+    """Move the bundle an install replaced out of the way instead of deleting it.
+
+    A SuperBrick that is still open runs from that bundle. If its executable is deleted, macOS
+    can no longer resolve the app's path (tccd's proc_pidpath fails), so the open/save panel
+    service quits at once and every file dialog fails until the app restarts. A moved file
+    keeps its path resolvable, so the open app keeps working."""
+    import time
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    for folder in (replaced_folder(), fallback):
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            kept = folder / (f"SuperBrick-replaced-{stamp}-{os.getpid()}.app" if folder == replaced_folder()
+                             else f".SuperBrick-replaced-{stamp}-{os.getpid()}.app")
+            os.replace(old, kept)
+            return kept
+        except OSError:
+            continue
+    return None
+
+
+def running_paths():
+    """The executable path of every running process, as the kernel resolves it now (a moved
+    file reports its new place; lsof would match a deleted file by its old name)."""
+    import ctypes
+    try:
+        libproc = ctypes.CDLL("/usr/lib/libproc.dylib")
+    except OSError:
+        return None
+    libproc.proc_pidpath.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32]
+    listing = subprocess.run(["ps", "-axo", "pid="], capture_output=True, text=True, check=False)
+    buf = ctypes.create_string_buffer(4096)
+    paths = []
+    for pid in listing.stdout.split():
+        if libproc.proc_pidpath(int(pid), buf, 4096) > 0:
+            paths.append(buf.value.decode(errors="replace"))
+    return paths
+
+
+def prune_replaced():
+    """Delete replaced bundles that no running SuperBrick runs from any more."""
+    folder = replaced_folder()
+    if not folder.is_dir():
+        return
+    paths = running_paths()
+    if paths is None:
+        return
+    for bundle in folder.glob("SuperBrick-replaced-*.app"):
+        prefix = str(bundle.resolve()) + "/"
+        if not any(p.startswith(prefix) for p in paths):
+            shutil.rmtree(bundle, ignore_errors=True)
 
 
 if __name__ == "__main__":

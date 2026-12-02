@@ -97,6 +97,9 @@ pub struct State {
     pub draft_checked: u64,
     /// The generation last seen and since when: a check starts once edits pause.
     pub draft_check_seen: (u64, Instant),
+    /// When `replaced_tick` last looked, and whether it already warned.
+    pub replaced_checked: Instant,
+    pub replaced_warned: bool,
     /// Subbuilds already turned flat (or left as they were) since the project opened, so an
     /// undo of that turn sticks when the subbuild is opened again.
     pub flattened: std::collections::HashSet<String>,
@@ -667,6 +670,22 @@ impl State {
         }
         link.tick(&self.snapshot);
     }
+    /// Every few seconds, notice when this app's files were replaced on disk (reinstalled while
+    /// open) and say to restart: macOS stops showing file dialogs for it until then.
+    pub fn replaced_tick(&mut self, ctx: &egui::Context) {
+        const EVERY: Duration = Duration::from_secs(5);
+        if self.replaced_warned || self.replaced_checked.elapsed() < EVERY {
+            return;
+        }
+        self.replaced_checked = Instant::now();
+        if crate::dialogs::replaced_on_disk() {
+            self.replaced_warned = true;
+            self.message = "SuperBrick was updated while open. Save, then quit and reopen it to use the new version (file dialogs won't open until you do).".into();
+            ctx.request_repaint();
+        }
+        ctx.request_repaint_after(EVERY);
+    }
+
     /// Check the agents' drafts against the model in the background. Edits only bump a
     /// generation; once they pause, a copy is replayed and checked on another thread (with its
     /// own checker process) and its verdicts land only if nothing changed meanwhile.
@@ -884,6 +903,8 @@ impl App {
             draft_check: None,
             draft_checked: 0,
             draft_check_seen: (0, Instant::now()),
+            replaced_checked: Instant::now(),
+            replaced_warned: false,
             flattened: Default::default(),
             listed: None,
             link: None,
@@ -1173,6 +1194,7 @@ impl App {
         }
         self.st.project_tick();
         self.st.draft_check_tick(ctx);
+        self.st.replaced_tick(ctx);
         self.st.prefs_tick();
         if let Some(p) = self.st.pending_open.take() {
             self.st.open(p, ctx);

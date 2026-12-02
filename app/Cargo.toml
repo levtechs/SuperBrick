@@ -10,6 +10,7 @@ name = "sb"
 path = "src/main.rs"
 
 [dependencies]
+libc = "0.2"
 png.workspace = true
 ldraw.workspace = true
 render.workspace = true

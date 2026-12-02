@@ -547,6 +547,7 @@ dependencies = [
  "engine",
  "glam",
  "ldraw",
+ "libc",
  "ops",
  "png",
  "render",
