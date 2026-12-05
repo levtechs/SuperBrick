@@ -12,6 +12,7 @@ The `sb` program inside the app is also the MCP server (stdio):
 |---|---|
 | The DMG | `/Applications/SuperBrick.app/Contents/MacOS/sb` |
 | Source (`tools/install.py`) | `~/.local/bin/sb` |
+| The Linux tarball ([below](#linux-headless)) | `<where you unpacked it>/bin/sb` |
 
 **Claude Code**:
 
@@ -55,6 +56,26 @@ project beside the chat.
 Any other MCP client works the same way: run `sb mcp --user NAME` over stdio. Scripts can also call
 the same eight tools from the command line, for example `sb P.sb --user NAME look '{}'`
 ([reference](SETUP.md#agent-tools)).
+
+### Linux (headless)
+
+Agents on a Linux machine can use SuperBrick without the window. Each release has a
+`superbrick-VERSION-linux-x86_64.tar.gz` holding `bin/sb`, the same command line and MCP server
+as the Mac app (no Studio renders). It needs a Vulkan GPU driver and, for connect, hinge,
+instructions and checks, a Python with NumPy and Pillow:
+
+```sh
+gh release download --repo levtechs/SuperBrick --pattern '*linux-x86_64.tar.gz'
+mkdir -p ~/.local/opt && tar -xzf superbrick-*-linux-x86_64.tar.gz -C ~/.local/opt
+ln -sf ~/.local/opt/superbrick-*-linux-x86_64/bin/sb ~/.local/bin/sb
+python3 -m venv ~/.local/share/SuperBrick/python
+~/.local/share/SuperBrick/python/bin/pip install numpy pillow scipy
+sb setup --library   # downloads the LDraw parts library (about 147 MB)
+```
+
+SuperBrick finds that Python and the library on its own. Pictures are drawn with Vulkan on the
+GPU; each running `sb mcp` keeps about 200 MB of graphics memory. Open the projects it makes in the
+Mac app to review the drafts. To build the tarball yourself, run `tools/release-linux.sh` on Linux.
 
 ## 2. Pick a name for each agent
 

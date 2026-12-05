@@ -34,18 +34,21 @@ fn home() -> PathBuf {
     PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
 }
 
-/// `~/Library/Application Support/SuperBrick` (or `$SB_SUPPORT_DIR`).
+/// `~/Library/Application Support/SuperBrick` on a Mac, `~/.local/share/SuperBrick` elsewhere
+/// (or `$SB_SUPPORT_DIR`).
 pub fn support_dir() -> PathBuf {
-    crate::app_env("SUPPORT_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home().join("Library/Application Support").join(crate::APP_NAME))
+    crate::app_env("SUPPORT_DIR").map(PathBuf::from).unwrap_or_else(|| {
+        let base = if cfg!(target_os = "macos") { "Library/Application Support" } else { ".local/share" };
+        home().join(base).join(crate::APP_NAME)
+    })
 }
 
-/// `~/Library/Caches/SuperBrick` (or `$SB_CACHE_DIR`).
+/// `~/Library/Caches/SuperBrick` on a Mac, `~/.cache/SuperBrick` elsewhere (or `$SB_CACHE_DIR`).
 pub fn cache_dir() -> PathBuf {
-    crate::app_env("CACHE_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home().join("Library/Caches").join(crate::APP_NAME))
+    crate::app_env("CACHE_DIR").map(PathBuf::from).unwrap_or_else(|| {
+        let base = if cfg!(target_os = "macos") { "Library/Caches" } else { ".cache" };
+        home().join(base).join(crate::APP_NAME)
+    })
 }
 
 /// Where a downloaded library lives.

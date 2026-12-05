@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 
 
@@ -45,13 +46,17 @@ def main():
     python = os.environ.get("SB_PYTHON", os.environ.get("CAD_PYTHON", "python3"))
     subprocess.run([python, "-c", "import numpy; from PIL import Image"], check=True)
     python = subprocess.check_output([python, "-c", "import sys; print(sys.executable)"], text=True).strip()
-    subprocess.run(["cargo", "build", "--release", "-p", "cad-app", "-p", "cad-cli"], cwd=root, check=True)
+    # Linux (servers, agents): only the headless `sb` (CLI and MCP server); the window is Mac-only.
+    linux = sys.platform.startswith("linux")
+    packages = ["-p", "ops", "--bin", "sb-headless"] if linux else ["-p", "cad-app", "-p", "cad-cli"]
+    subprocess.run(["cargo", "build", "--release", *packages], cwd=root, check=True)
     metadata = json.loads(subprocess.check_output(
         ["cargo", "metadata", "--no-deps", "--format-version", "1"], cwd=root
     ))
     stage_share(root, prefix / "share/superbrick")
     release = Path(metadata["target_directory"]) / "release"
-    atomic_copy(release / "sb-dev", prefix / "bin/sb-dev")
+    if not linux:
+        atomic_copy(release / "sb-dev", prefix / "bin/sb-dev")
     if args.app:
         version = next(p["version"] for p in metadata["packages"] if p["name"] == "cad-app")
         app = build_app(root, release / "sb", prefix / "share/superbrick", args.app.expanduser().resolve(), python,
@@ -64,7 +69,7 @@ def main():
         command.chmod(0o755)
         print(f"Installed {app} (open it from Applications, Spotlight or Launchpad)")
     else:
-        atomic_copy(release / "sb", command)
+        atomic_copy(release / ("sb-headless" if linux else "sb"), command)
     print(f"Installed {command}\nRun: sb [project.sb | model.ldr]  (an old bin/cad, if any, is left alone)\nThe LDraw library: LeoCAD's, or run `sb setup --library` once.")
 
 
@@ -100,13 +105,15 @@ def stage_share(root, share, min_macos=None):
     for asset in SEARCH_ASSETS:
         atomic_copy(found["search"] / asset, share / "search" / asset)
     connector_target = share / "connectors"
-    with tempfile.TemporaryDirectory(prefix="sb-ray-build-") as build:
-        library = Path(build) / "studio_rays.dylib"
-        command = ["clang++", "-O3", "-std=c++17", "-dynamiclib", "-pthread", "-install_name", "@loader_path/studio_rays.dylib"]
-        if min_macos:
-            command += [f"-mmacosx-version-min={min_macos}", "-arch", "arm64"]
-        subprocess.run(command + [str(root / "app/src/studio_rays.cpp"), "-o", str(library)], check=True)
-        atomic_copy(library, connector_target / "studio_rays.dylib")
+    # Studio renders (studio_rays) are Mac-only; headless Linux installs skip them.
+    if sys.platform == "darwin":
+        with tempfile.TemporaryDirectory(prefix="sb-ray-build-") as build:
+            library = Path(build) / "studio_rays.dylib"
+            command = ["clang++", "-O3", "-std=c++17", "-dynamiclib", "-pthread", "-install_name", "@loader_path/studio_rays.dylib"]
+            if min_macos:
+                command += [f"-mmacosx-version-min={min_macos}", "-arch", "arm64"]
+            subprocess.run(command + [str(root / "app/src/studio_rays.cpp"), "-o", str(library)], check=True)
+            atomic_copy(library, connector_target / "studio_rays.dylib")
     for name in BENCH_FILES:
         atomic_copy(found["bench"] / name, connector_target / "bench" / name)
     atomic_copy(root / "app/src/cad_contact_policy.py", connector_target / "bench/cad_contact_policy.py")
