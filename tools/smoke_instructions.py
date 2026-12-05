@@ -1,10 +1,12 @@
 """Exercise the actual headless binary on increasing ordinary/SNOT/tilted builds.
 
-Run from cad/: python3 tools/smoke_instructions.py [--binary ~/.local/bin/cad]
+Run from cad/: python3 tools/smoke_instructions.py [--binary target/debug/sb]
+The app binary is `sb`; build it with `cargo build -p cad-app` (or pass --binary).
 All inputs and outputs are new files under one temporary directory.
 """
 import argparse
 import json
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -18,9 +20,12 @@ import ldraw
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--binary', type=Path, default=ROOT/'target/debug/cad-app')
+    parser.add_argument('--binary', type=Path, default=None)
     args = parser.parse_args()
-    binary = args.binary.expanduser().resolve()
+    candidates = [args.binary] if args.binary else [ROOT/'target/debug/sb', ROOT/'target/release/sb', shutil.which('sb')]
+    binary = next((Path(c).expanduser().resolve() for c in candidates if c and Path(c).expanduser().is_file()), None)
+    if binary is None:
+        sys.exit('No sb binary found: build it with `cargo build -p cad-app` or pass --binary PATH')
     folder = Path(tempfile.mkdtemp(prefix='cad-instruction-smoke-'))
     lib = ldraw.get_library()
     stack = [ldraw.Ref('3005.dat', 4, np.array([0., -24.*i, 0.]), np.eye(3)) for i in range(5)]
@@ -47,7 +52,12 @@ def main():
         assert plan['final_pose_check_passed'] and plan['assembly_path_found']
         assert sorted(i for s in plan['steps'] if s['kind'] == 'part' for i in s['added']) == list(range(len(refs)))
         assert (output/'instructions.html').is_file()
-        assert all((output/f'step-{i:04}.png').is_file() for i in range(1, len(plan['steps'])+1))
+        # Small subbuilds fold into callouts (fewer pages than plan steps), and
+        # a step whose pieces hide one another is laid out one layer per page
+        # (more), but never more pages than pieces.
+        pages = result['result']['steps']
+        assert 1 <= pages <= len(refs)
+        assert all((output/f'step-{i:04}.png').is_file() for i in range(1, pages+1))
         assert source.read_bytes() == original
         refused = subprocess.run([str(binary), str(source), '--generate-instructions', '--output', str(output)], capture_output=True, text=True, timeout=10)
         assert refused.returncode != 0, 'An existing output folder must never be overwritten'
@@ -57,7 +67,7 @@ def main():
     assert run.returncode==0,(run.stdout,run.stderr)
     assert json.loads((high_output/'job.json').read_text())['high_quality'] is True
     from PIL import Image
-    with Image.open(high_output/'step-0005.png') as image:assert image.size==(192,192)
+    with Image.open(high_output/'step-0001.png') as image:assert image.size==(192,192)
     print(json.dumps({'pass':True,'mode':'high-quality','resolution':192}),flush=True)
 
 

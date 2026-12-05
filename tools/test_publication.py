@@ -75,16 +75,31 @@ class PublicationTests(unittest.TestCase):
         rejected,_=publication.finish_subbuilds_before_attachment(obstructed,[[0,3],[1]],refs)
         self.assertEqual(rejected,obstructed)
 
-    def test_camera_changes_for_occlusion(self):
-        refs=[ldraw.Ref('3005.dat',4,np.array([0.,0.,0.]),np.eye(3)),ldraw.Ref('3005.dat',1,np.array([0.,0.,22.]),np.eye(3))]
-        chooser=publication.InstructionViews(refs,self.lib)
+    def test_camera_stays_while_the_new_piece_shows_and_otherwise_turns_the_least(self):
+        chooser=publication.InstructionViews(self.stack(),self.lib)
         first=chooser.previous
-        # Test the hidden direction, then require a visible alternative rather
-        # than a fixed universal azimuth for the booklet.
-        best=[]
-        for target in [0,1]:
-            chooser.previous=first;view,changed,visible=chooser.choose([0,1],{target},[0,1]);best.append((changed,visible))
-        self.assertTrue(any(changed for changed,_ in best));self.assertTrue(all(v>.5 for _,v in best))
+        def scores(table,default=(.3,100)):
+            return lambda visible,added,fit:(lambda view:table.get(view,default))
+        # Well enough seen from where we are: keep the camera still.
+        chooser.scorer=scores({first:(.6,100),(140,30):(1.,100)})
+        self.assertEqual(chooser.choose([0,1],{1},[0,1])[:2],(first,False))
+        # Hidden: of the views that show it nearly as well as the best one,
+        # take the smallest turn, and look from below only as a last resort.
+        chooser.previous=first
+        chooser.scorer=scores({first:(.2,100),(40,30):(.9,100),(140,55):(.95,100),(-40,-30):(.99,100)})
+        view,changed,visible=chooser.choose([0,1],{1},[0,1])
+        self.assertEqual((view,changed),((40,30),True));self.assertAlmostEqual(visible,.9)
+
+    def test_camera_changes_for_occlusion(self):
+        refs=[ldraw.Ref('3005.dat',4,np.array([0.,0.,0.]),np.eye(3)),ldraw.Ref('3001.dat',1,np.array([0.,0.,30.]),np.eye(3)),
+              ldraw.Ref('3001.dat',1,np.array([0.,0.,-30.]),np.eye(3)),ldraw.Ref('3001.dat',1,np.array([30.,0.,0.]),np.array([[0.,0.,1.],[0.,1.,0.],[-1.,0.,0.]])),
+              ldraw.Ref('3001.dat',1,np.array([-30.,0.,0.]),np.array([[0.,0.,1.],[0.,1.,0.],[-1.,0.,0.]]))]
+        chooser=publication.InstructionViews(refs,self.lib)
+        # A 1x1 brick walled in on all sides cannot be seen well from the
+        # usual low view; the camera must find one that shows it.
+        everything=list(range(len(refs)))
+        view,changed,visible=chooser.choose(everything,{0},everything)
+        self.assertGreater(visible,.3)
 
     def test_instruction_views_never_keep_straight_on_camera(self):
         chooser=publication.InstructionViews(self.stack(),self.lib)
@@ -118,9 +133,34 @@ class PublicationTests(unittest.TestCase):
         columns=[refs[i].pos[0] for s in steps if s['kind']=='part' for i in s['added'] if i]
         self.assertEqual(sum(a!=b for a,b in zip(columns,columns[1:])),1,columns)
 
+    def test_scene_is_built_one_figure_at_a_time(self):
+        # Two towers on one plate, planned course by course across both:
+        # the booklet finishes one tower before starting the other.
+        refs=[ldraw.Ref('3958.dat',7,np.zeros(3),np.eye(3))]
+        for k in range(1,23):
+            for x in (-50.,50.):refs.append(ldraw.Ref('3005.dat',4,np.array([x,-24.*k,10.]),np.eye(3)))
+        links={}
+        for i in range(1,len(refs)):
+            below=0 if i<=2 else i-2
+            links[(below,i)]=[1]
+        steps=[];shown=[]
+        for i in range(len(refs)):
+            shown=shown+[i];steps.append(dict(kind='part',group=1,visible=list(shown),added=[i],direction=[0.,1.,0.],staging_distance=24.))
+        out=publication.figure_by_figure(steps,refs,links)
+        order=[s['added'][0] for s in out]
+        self.assertEqual(sorted(order),list(range(len(refs))))
+        side=[refs[i].pos[0]>0 for i in order[3:]]
+        self.assertEqual(sum(a!=b for a,b in zip(side,side[1:])),1,side)
+        self.assertEqual(out[-1]['visible'],order)
+
     def stack(self):
         return [ldraw.Ref('3005.dat',4,np.array([0.,0.,0.]),np.eye(3)),
                  ldraw.Ref('3005.dat',1,np.array([0.,-24.,0.]),np.eye(3))]
+
+    def tower(self):
+        # Four 1x1 bricks: the first printed step takes the base and the
+        # two pressed onto it, so the booklet has exactly two steps.
+        return [ldraw.Ref('3005.dat',4 if k%2==0 else 1,np.array([0.,-24.*k,0.]),np.eye(3)) for k in range(4)]
 
     def test_base_goes_down_first_and_each_course_is_finished_before_the_next(self):
         # A running-bond wall: each upper brick straddles two lower ones.
@@ -185,7 +225,7 @@ class PublicationTests(unittest.TestCase):
             for high in [False,True]:
                 publication.configure_render(high)
                 with tempfile.TemporaryDirectory(prefix='cad-quality-test-') as d:
-                    out=Path(d);result=publication.instructions(self.stack(),self.lib,out,192)
+                    out=Path(d);result=publication.instructions(self.tower(),self.lib,out,192)
                     with Image.open(out/'step-0002.png') as image:self.assertEqual(image.size,(192,192))
                     self.assertEqual(result['steps'],2)
         finally:
@@ -340,15 +380,19 @@ class PublicationTests(unittest.TestCase):
 
     def test_document_images_numbering_manifest_and_studio_pixels(self):
         from PIL import Image
-        refs=self.stack();before=[r.line() for r in refs]
+        refs=self.tower();before=[r.line() for r in refs]
         with tempfile.TemporaryDirectory(prefix='cad-publication-test-') as d:
             out=Path(d);result=publication.instructions(refs,self.lib,out,160)
             self.assertEqual(result['steps'],2)
             self.assertEqual(len(result['pages']),2)
-            self.assertEqual(result['pages'][0]['parts'],'1×')
+            self.assertRegex(result['pages'][0]['parts'],r'^1x \S+ 3005, 2x \S+ 3005$')
             text=(out/'instructions.html').read_text()
-            self.assertIn('Page 0',text);self.assertIn('<h1>1</h1>',text);self.assertIn('<h1>2</h1>',text)
-            self.assertNotIn('previous pieces are faded',text);self.assertNotIn('3005.dat',text)
+            # LEGO-style panels: the step number, parts box and turn sign are
+            # drawn into each step picture; the page lays the panels out.
+            self.assertIn('4 pieces · 2 steps',text);self.assertIn('src="step-0001.png"',text);self.assertIn('src="step-0002.png"',text)
+            self.assertNotIn('Draft',text);self.assertNotIn('3005.dat',text)
+            self.assertEqual(Image.open(out/'step-0001.png').size,(160,160))
+            self.assertEqual(Image.open(out/'parts-0001.png').mode,'RGBA')
             self.assertTrue(result['pages'][0]['local_build_frame'])
             plan=json.loads((out/'plan.json').read_text())
             self.assertEqual(len(plan['steps']),2)
