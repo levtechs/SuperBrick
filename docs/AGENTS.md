@@ -88,6 +88,21 @@ Mac app to review the drafts. To build the tarball yourself, run `tools/release-
   one process.
 - Never use `--user human`. It edits the model directly, with no draft to review.
 
+### Builders in copies of one project
+
+When nobody accepts drafts (an agent-only project), the whole model can live in one agent's
+drafts. To give several builders their own copy of it:
+
+1. Copy the project to a new file, for example `sqlite3 drama.sb ".backup grape.sb"`.
+2. The builder opens the copy under its own name (`as: "claude-grape"`) and runs
+   `project {action:"adopt", agent:"claude"}`. It takes over that agent's live drafts in the copy,
+   with the parts it has seen and its selections, and builds on them. The original file is not
+   touched.
+
+An agent keeps to one project once it has proposed something there; until then it may open
+another. A file deleted and copied again under the same name (with its `-wal` and `-shm`) is
+opened afresh on the next call, so a retry needs neither a new name nor a server restart.
+
 ## 3. Install the design skill
 
 [`skills/lego-design`](../skills/lego-design) teaches an agent to design original models: a written

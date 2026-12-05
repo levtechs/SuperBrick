@@ -343,9 +343,18 @@ struct Server {
     /// Let an agent open more than one project (`sb mcp --any-project`); normally it keeps to the first.
     any_project: bool,
     lib: Mutex<Option<Arc<Library>>>,
-    sessions: Mutex<HashMap<(String, PathBuf), Arc<Mutex<Session>>>>,
+    /// Open projects per (agent, file), with the identity of the file each was opened from.
+    sessions: Mutex<HashMap<(String, PathBuf), (Arc<Mutex<Session>>, Option<FileId>)>>,
     /// The project each agent works in.
     current: Mutex<HashMap<String, PathBuf>>,
+}
+
+/// Device and inode of a file: a project copied over an open one is a new file to reopen.
+type FileId = (u64, u64);
+
+fn file_id(path: &Path) -> Option<FileId> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -395,12 +404,20 @@ impl Server {
             }
         };
         if !self.any_project {
-            if let Some(cur) = lock(&self.current).get(user).filter(|c| **c != key) {
-                return Err(format!(
-                    "{user} already works in {}. Each agent builds in one project: make other pieces as sub-builds inside it \
-                     (build them aside, group them, then where/place them; or edit op subbuild) instead of a second project.",
-                    cur.display()
-                ));
+            // A project whose file is gone, or where the agent has no live drafts, no longer holds it.
+            let held = lock(&self.current).get(user).filter(|c| **c != key && c.exists()).cloned();
+            if let Some(cur) = held {
+                let open = lock(&self.sessions).get(&(user.to_string(), cur.clone())).map(|(s, _)| s.clone());
+                let busy = open.is_some_and(|s| lock(&s).engine.drafts.pending(user).next().is_some());
+                if busy {
+                    return Err(format!(
+                        "{user} already works in {}. Each agent builds in one project: make other pieces as sub-builds inside it \
+                         (build them aside, group them, then where/place them; or edit op subbuild) instead of a second project. \
+                         To build alongside another builder, open a copy of the project under your own name (as) and take over \
+                         its drafts with project action adopt.",
+                        cur.display()
+                    ));
+                }
             }
         }
         if !key.exists() {
@@ -411,17 +428,24 @@ impl Server {
             crate::create_project_as(&key, &title, import, user, self.lib()?)?;
             crate::recent::made_outside_the_app(&key);
         }
-        let id = (user.to_string(), key.clone());
-        if !lock(&self.sessions).contains_key(&id) {
-            let s = Session::open(&key, user, self.lib()?)?;
-            lock(&self.sessions).insert(id, Arc::new(Mutex::new(s)));
-        }
+        self.session(user, &key)?;
         lock(&self.current).insert(user.to_string(), key.clone());
         Ok(key)
     }
 
+    /// The agent's session on `key`, opened again when the file was replaced since (a fresh copy
+    /// under the same name).
     fn session(&self, user: &str, key: &Path) -> Result<Arc<Mutex<Session>>, String> {
-        lock(&self.sessions).get(&(user.to_string(), key.to_path_buf())).cloned().ok_or_else(|| format!("{} is not open", key.display()))
+        let id = (user.to_string(), key.to_path_buf());
+        let now = file_id(key).ok_or_else(|| format!("{} does not exist any more", key.display()))?;
+        if let Some((s, opened)) = lock(&self.sessions).get(&id) {
+            if *opened == Some(now) {
+                return Ok(s.clone());
+            }
+        }
+        let s = Arc::new(Mutex::new(Session::open(key, user, self.lib()?)?));
+        lock(&self.sessions).insert(id, (s.clone(), Some(now)));
+        Ok(s)
     }
 
     fn no_project(&self, user: &str) -> String {
@@ -1015,6 +1039,40 @@ mod tests {
     }
 
     #[test]
+    fn a_copied_over_project_is_opened_again_and_an_idle_agent_may_move_on() {
+        let dir = std::env::temp_dir().join(format!("sb-front-open-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (dir.join("a.sb"), dir.join("b.sb"));
+        crate::create_project(&a, "a", None).unwrap();
+        crate::create_project(&b, "b", None).unwrap();
+        let server = Server::new("claude", false);
+        let edit = json!({"ops": [{"op": "add", "part": "3001", "color": 4, "at": [0, 0, 0]}], "images": false});
+        let open = |p: &Path| json!({"action": "open", "path": p});
+
+        // Nothing proposed in a yet, so the agent may switch to b; with a draft in b it stays there.
+        assert!(server.call("project", open(&a)).ok);
+        assert!(server.call("project", open(&b)).ok);
+        let r = server.call("edit", edit.clone());
+        assert!(r.ok, "{}", r.text);
+        let r = server.call("project", open(&a));
+        assert!(!r.ok && r.text.contains("adopt"), "{}", r.text);
+
+        // A fresh copy over b (a retry, the old file deleted with its -wal and -shm) is a new
+        // project: the server opens it again.
+        for ext in ["sb", "sb-wal", "sb-shm"] {
+            let _ = std::fs::remove_file(b.with_extension(ext));
+        }
+        std::fs::copy(&a, &b).unwrap();
+        let r = server.call("project", json!({"action": "drafts"}));
+        assert!(r.ok, "{}", r.text);
+        let key = b.canonicalize().unwrap();
+        let s = server.session("claude", &key).unwrap();
+        assert_eq!(lock(&s).engine.drafts.pending("claude").count(), 0, "the copy has no drafts");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_reinstall_hands_the_next_tool_call_and_what_follows_to_the_new_binary() {
         let dir = std::env::temp_dir().join(format!("sb-reload-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1060,6 +1118,9 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let (a, b) = (dir.join("a.sb"), dir.join("b.sb"));
         let r = server.call("project", json!({"action": "open", "path": a, "create": true}));
+        assert!(r.ok, "{}", r.text);
+        // Once it has proposed something there, the agent keeps to that project.
+        let r = server.call("edit", json!({"ops": [{"op": "add", "part": "3001", "color": 4, "at": [0, 0, 0]}], "images": false}));
         assert!(r.ok, "{}", r.text);
         let r = server.call("project", json!({"action": "open", "path": b, "create": true}));
         assert!(!r.ok && r.text.contains("one project"), "{}", r.text);

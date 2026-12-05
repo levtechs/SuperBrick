@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 const ACTIONS: &[&str] = &[
     "info", "parts", "inspect", "drafts", "accept", "reject", "withdraw", "log", "branches", "branch", "restore",
     "checkpoint", "export", "selections", "forget", "prefs", "set", "assets", "save_asset", "colours", "inventory",
+    "adopt",
 ];
 
 pub fn schema() -> Value {
@@ -17,7 +18,8 @@ pub fn schema() -> Value {
         "type": "object",
         "properties": {
             "action": {"type": "string", "enum": ACTIONS,
-                "description": "info: summary. parts: list parts (ids/box, offset, limit). inspect: a part's connectors and size (id or part number), with a labelled picture. drafts: pending proposals. accept (human only) / reject / withdraw: drafts by id. log: versions. branches / branch (create, name, from). restore: a version (human). checkpoint: save a version now (human). export: LDraw to a path. selections / forget (a selection). prefs / set (key, value). assets / save_asset (id, path). colours: common colours. inventory: the model's parts counted by part and colour (steps:\"1-8\" for some steps only, e.g. a bag or a sorting group); with against (a set number, a booklet_inventory.json path or a [{part, color, qty}] list) also what is missing, extra or in the wrong colour."},
+                "description": "info: summary. parts: list parts (ids/box, offset, limit). inspect: a part's connectors and size (id or part number), with a labelled picture. drafts: pending proposals. accept (human only) / reject / withdraw: drafts by id. log: versions. branches / branch (create, name, from). restore: a version (human). checkpoint: save a version now (human). export: LDraw to a path. selections / forget (a selection). prefs / set (key, value). assets / save_asset (id, path). colours: common colours. inventory: the model's parts counted by part and colour (steps:\"1-8\" for some steps only, e.g. a bag or a sorting group); with against (a set number, a booklet_inventory.json path or a [{part, color, qty}] list) also what is missing, extra or in the wrong colour. adopt (agent): take over another agent's live drafts with what it has seen and its selections, e.g. in a copy of a project made for you to build in alongside it; you need no live drafts of your own."},
+            "agent": {"type": "string", "description": "adopt: the agent whose drafts to take over."},
             "steps": {"description": "inventory: only parts in these steps, \"5\", \"3-7\", \"1-8,12\" or a list."},
             "against": {"description": "inventory: a set number (\"40809\"), a path to a JSON file {parts:[{part, color, qty}]} or such a list."},
             "ids": ids_prop("Parts (parts, inspect) or draft ids (accept, reject, withdraw)"),
@@ -50,6 +52,7 @@ pub fn run(s: &mut Session, args: &Value) -> Result<Reply> {
         "inspect" => inspect(s, args),
         "drafts" => drafts(s),
         "accept" | "reject" | "withdraw" => decide(s, args, action),
+        "adopt" => adopt(s, args),
         "log" => {
             let log = s.store.log(&s.branch, args::usize_arg(args, "limit", 20, 200))?;
             let lines: Vec<String> = log
@@ -380,6 +383,39 @@ fn drafts(s: &mut Session) -> Result<Reply> {
     };
     let (img, _) = s.picture(&model, shot);
     Ok(Reply::ok(lines.join("\n"), data).image(img))
+}
+
+/// Take over another agent's live drafts, so builders can work side by side in copies of one
+/// project, each under its own name.
+fn adopt(s: &mut Session, args: &Value) -> Result<Reply> {
+    let from = args::str_arg(args, "agent").ok_or("adopt needs agent: whose drafts to take over")?;
+    if s.is_human() {
+        return Err("adopt is for agents: the human accepts drafts instead".into());
+    }
+    if from == HUMAN || from == s.user {
+        return Err(format!("adopt takes another agent's drafts, not {from:?}'s"));
+    }
+    let me = s.user.clone();
+    let turn = s.engine.drafts.ops.iter().filter(|d| d.session == from).map(|d| d.turn).max().unwrap_or(0);
+    let moved = s.store.hand_over(&s.branch, from, &me)?;
+    if moved.is_empty() {
+        return Err(format!("{from} has no live drafts on {}", s.branch));
+    }
+    if turn > s.turn {
+        // Continue the turn count, so later drafts never repeat an adopted draft's turn.
+        s.turn = turn;
+        s.store.set_pref(&format!("user:{me}"), "turn", &json!(turn))?;
+    }
+    s.resync()?;
+    let parts = s.view().parts.len();
+    Ok(Reply::ok(
+        format!(
+            "Took over {} drafts from {from} ({}): they are yours now, your model shows them ({parts} parts) and your edits build on them.",
+            moved.len(),
+            fmt_ids(moved.iter().copied())
+        ),
+        json!({"adopted": moved, "from": from, "parts": parts}),
+    ))
 }
 
 fn decide(s: &mut Session, args: &Value, action: &str) -> Result<Reply> {

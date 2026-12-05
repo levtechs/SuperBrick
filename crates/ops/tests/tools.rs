@@ -65,6 +65,47 @@ fn human_edits_directly_and_agent_proposes() {
 }
 
 #[test]
+fn an_agent_adopts_another_agents_drafts_in_a_copy() {
+    let path = project("adopt");
+    let mut first = Session::open(&path, "claude", lib()).unwrap();
+    let r = call(&mut first, "edit", json!({"ops": [brick([0.0, 0.0, 0.0])], "images": false}));
+    assert!(r.ok, "{}", r.text);
+    let r = call(&mut first, "edit", json!({"ops": [brick([0.0, -24.0, 0.0])], "images": false}));
+    assert!(r.ok, "{}", r.text);
+    let r = call(&mut first, "select", json!({"ids": "all", "name": "tower", "picture": false}));
+    assert!(r.ok, "{}", r.text);
+    drop(first);
+
+    // A copy for a second builder, as `sqlite3 .backup` or cp makes it.
+    let copy = path.with_file_name("adopt-copy.sb");
+    std::fs::copy(&path, &copy).unwrap();
+    let mut grape = Session::open(&copy, "claude-grape", lib()).unwrap();
+    assert_eq!(grape.view().parts.len(), 0, "another agent's drafts are not in its model");
+
+    let r = call(&mut grape, "project", json!({"action": "adopt", "agent": "human"}));
+    assert!(!r.ok, "the human's work is not adoptable");
+    let r = call(&mut grape, "project", json!({"action": "adopt", "agent": "claude"}));
+    assert!(r.ok, "{}", r.text);
+    assert_eq!(grape.view().parts.len(), 2, "adopted drafts are in its model");
+    assert_eq!(grape.engine.drafts.pending("claude-grape").count(), 2);
+
+    // It builds on them: a third brick on the adopted tower, with no stale-part refusal.
+    let top = grape.view().parts.values().find(|p| p.pos.y < -1.0).unwrap().id;
+    let r = call(&mut grape, "edit", json!({"ops": [{"op": "move", "ids": [top], "by": [20, 0, 0]}], "images": false}));
+    assert!(r.ok, "{}", r.text);
+    let r = call(&mut grape, "select", json!({"ids": "tower", "picture": false}));
+    assert!(r.ok, "the selection came along: {}", r.text);
+
+    // Taking over again is refused: two draft chains can't be merged.
+    let r = call(&mut grape, "project", json!({"action": "adopt", "agent": "claude"}));
+    assert!(!r.ok);
+    // The original project is untouched.
+    let mut first = Session::open(&path, "claude", lib()).unwrap();
+    assert_eq!(first.view().parts.len(), 2);
+    assert_eq!(first.engine.drafts.pending("claude").count(), 2);
+}
+
+#[test]
 fn agents_cannot_accept() {
     let path = project("noaccept");
     let mut agent = Session::open(&path, "claude", lib()).unwrap();

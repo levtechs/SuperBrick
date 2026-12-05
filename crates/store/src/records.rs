@@ -126,6 +126,41 @@ impl Store {
             .transpose()
     }
 
+    /// Give `from`'s live drafts on `branch` to `to`, with the parts `from` has seen and its
+    /// selections and candidate sets: for a copy of a project made for another agent. Returns the
+    /// draft ids handed over. Refused when `to` has live drafts of its own, because two draft
+    /// chains can't be merged.
+    pub fn hand_over(&mut self, branch: &str, from: &str, to: &str) -> Result<Vec<u64>> {
+        let live = self.load_drafts(branch, true)?;
+        if live.iter().any(|d| d.session == to) {
+            return Err(format!("{to} already has live drafts here, and two agents' drafts can't be merged into one chain"));
+        }
+        let rows: Vec<(u64, String)> = live
+            .into_iter()
+            .filter(|d| d.session == from)
+            .map(|mut d| {
+                d.session = to.to_string();
+                (d.id, serde_json::to_string(&d).unwrap())
+            })
+            .collect();
+        let origin = self.origin().to_string();
+        self.write(|tx| {
+            for (id, json) in &rows {
+                tx.execute("UPDATE drafts SET user=?2, json=?3, updated=?4 WHERE id=?1", params![*id as i64, to, json, now()])?;
+                Self::log_change(tx, &origin, to, "draft", &id.to_string())?;
+            }
+            tx.execute(
+                "INSERT OR REPLACE INTO observations(user,branch,part,hash) \
+                 SELECT ?2,branch,part,hash FROM observations WHERE user=?1 AND branch=?3",
+                params![from, to, branch],
+            )?;
+            tx.execute("UPDATE selections SET user=?2 WHERE user=?1", params![from, to])?;
+            tx.execute("UPDATE candidates SET user=?2 WHERE user=?1", params![from, to])?;
+            Ok(())
+        })?;
+        Ok(rows.into_iter().map(|r| r.0).collect())
+    }
+
     // ---- observations -----------------------------------------------------------------------
     pub fn save_observations(&mut self, user: &str, branch: &str, seen: &BTreeMap<Id, u64>) -> Result<()> {
         let rows: Vec<_> = seen.iter().map(|(k, v)| (*k as i64, *v as i64)).collect();

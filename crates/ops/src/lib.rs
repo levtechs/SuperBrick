@@ -183,6 +183,12 @@ impl Session {
         Ok(())
     }
 
+    /// Reload everything from the store, even if this session wrote the last change.
+    pub fn resync(&mut self) -> Result<()> {
+        self.change = -1;
+        self.sync()
+    }
+
     pub fn save_observations(&mut self) -> Result<()> {
         let seen = self.engine.drafts.seen.get(&self.user).cloned().unwrap_or_default();
         self.store.save_observations(&self.user, &self.branch, &seen)
