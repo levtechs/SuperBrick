@@ -74,8 +74,12 @@ sb setup --library   # downloads the LDraw parts library (about 147 MB)
 ```
 
 SuperBrick finds that Python and the library on its own. Pictures are drawn with Vulkan on the
-GPU; each running `sb mcp` keeps about 200 MB of graphics memory. Open the projects it makes in the
-Mac app to review the drafts. To build the tarball yourself, run `tools/release-linux.sh` on Linux.
+GPU. A running `sb mcp` holds graphics memory only while it draws, and lets go of the GPU after
+90 seconds without a picture (`SB_GPU_IDLE=<seconds>` changes that; `0` keeps it). To keep it off
+a card other jobs need, set `SB_GPU` in the server's environment: a number picks a GPU in PCI bus
+order (the same order as `nvidia-smi`), other text matches part of a GPU's name or bus id, and
+`cpu` draws on the CPU (slower; needs Mesa's lavapipe). Open the projects it makes in the Mac app
+to review the drafts. To build the tarball yourself, run `tools/release-linux.sh` on Linux.
 
 ## 2. Pick a name for each agent
 

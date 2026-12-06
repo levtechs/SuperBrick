@@ -23,13 +23,29 @@ pub struct Gpu {
 
 impl Gpu {
     /// A device with no window, for offscreen frames and benchmarks.
+    ///
+    /// `SB_GPU` picks the device on a machine whose GPUs are shared with other jobs: `cpu` draws
+    /// on the processor (lavapipe, llvmpipe, WARP), a number picks that GPU counted in PCI bus
+    /// order (the same numbering as `nvidia-smi`), anything else picks the first GPU whose name
+    /// or PCI bus id contains it. Unset or empty: the fastest GPU.
     pub fn headless() -> Result<Gpu, String> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            ..Default::default()
-        }))
-        .map_err(|e| format!("no GPU adapter: {e}"))?;
+        let choice = std::env::var("SB_GPU").unwrap_or_default();
+        let adapter = match choice.trim() {
+            "" => pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                ..Default::default()
+            }))
+            .map_err(|e| format!("no GPU adapter: {e}"))?,
+            c if c.eq_ignore_ascii_case("cpu") => {
+                pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                    force_fallback_adapter: true,
+                    ..Default::default()
+                }))
+                .map_err(|e| format!("SB_GPU=cpu: no software renderer (install lavapipe or llvmpipe): {e}"))?
+            }
+            c => chosen_gpu(&instance, c)?,
+        };
         let info = adapter.get_info();
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("cad"),
@@ -47,6 +63,51 @@ impl Gpu {
     pub fn wait(&self) {
         let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
     }
+}
+
+/// The GPU `SB_GPU` names: a number counts GPUs in PCI bus order, other text matches a name or bus id.
+fn chosen_gpu(instance: &wgpu::Instance, choice: &str) -> Result<wgpu::Adapter, String> {
+    let mut gpus: Vec<wgpu::Adapter> = Vec::new();
+    for a in pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all())) {
+        let info = a.get_info();
+        if info.device_type == wgpu::DeviceType::Cpu {
+            continue;
+        }
+        // One entry per card: a card seen through Vulkan and GL keeps its Vulkan (or Metal/DX12) adapter.
+        let same = gpus.iter().position(|g| {
+            let o = g.get_info();
+            if info.device_pci_bus_id.is_empty() { o.name == info.name } else { o.device_pci_bus_id == info.device_pci_bus_id }
+        });
+        match same {
+            Some(i) if gpus[i].get_info().backend == wgpu::Backend::Gl && info.backend != wgpu::Backend::Gl => gpus[i] = a,
+            Some(_) => {}
+            None => gpus.push(a),
+        }
+    }
+    gpus.sort_by_key(|g| g.get_info().device_pci_bus_id.to_ascii_lowercase());
+    let found = match choice.parse::<usize>() {
+        Ok(n) => gpus.get(n).cloned(),
+        Err(_) => {
+            let want = choice.to_ascii_lowercase();
+            gpus.iter()
+                .find(|g| {
+                    let i = g.get_info();
+                    i.name.to_ascii_lowercase().contains(&want) || i.device_pci_bus_id.to_ascii_lowercase().contains(&want)
+                })
+                .cloned()
+        }
+    };
+    found.ok_or_else(|| {
+        let list: Vec<String> = gpus
+            .iter()
+            .enumerate()
+            .map(|(n, g)| {
+                let i = g.get_info();
+                format!("{n}: {} ({})", i.name, i.device_pci_bus_id)
+            })
+            .collect();
+        format!("SB_GPU={choice}: no such GPU; there is {}", if list.is_empty() { "none".into() } else { list.join(", ") })
+    })
 }
 
 #[repr(C)]

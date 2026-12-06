@@ -11,8 +11,8 @@ use glam::{DMat3, DVec3, Vec3, Vec4Swizzles};
 use ldraw::{FlatPart, Library, Lod};
 use render::{Camera, Panel, Rect, RenderOptions, RenderService, RgbaImage};
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, OnceLock};
-use std::time::Instant;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
@@ -162,10 +162,58 @@ pub struct Picture {
     pub notes: Vec<String>,
 }
 
-/// The process's warm renderer (created on first use; GPU setup is the slow part).
+/// How long the renderer stays warm after its last picture. Then its GPU device is dropped, so a
+/// long-running `sb mcp` holds no GPU memory between bursts of work (on a machine whose small
+/// GPUs are shared with render jobs, a few hundred MB held for hours matters). `SB_GPU_IDLE`
+/// overrides it in seconds; 0 keeps the renderer for the life of the process.
+const IDLE: Duration = Duration::from_secs(90);
+
+struct Warm {
+    service: Option<Arc<RenderService>>,
+    used: Option<Instant>,
+    reaper: bool,
+}
+
+static WARM: Mutex<Warm> = Mutex::new(Warm { service: None, used: None, reaper: false });
+
+fn warm() -> std::sync::MutexGuard<'static, Warm> {
+    WARM.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The process's warm renderer: created on first use (GPU setup is the slow part) and released
+/// after [`IDLE`] without a picture.
 pub fn service() -> Result<Arc<RenderService>, String> {
-    static SERVICE: OnceLock<Result<Arc<RenderService>, String>> = OnceLock::new();
-    SERVICE.get_or_init(|| RenderService::new().map(Arc::new)).clone()
+    let idle = std::env::var("SB_GPU_IDLE").ok().and_then(|s| s.trim().parse::<u64>().ok()).map_or(IDLE, Duration::from_secs);
+    let mut w = warm();
+    w.used = Some(Instant::now());
+    if let Some(s) = &w.service {
+        return Ok(s.clone());
+    }
+    let s = Arc::new(RenderService::new()?);
+    w.service = Some(s.clone());
+    if !w.reaper && !idle.is_zero() {
+        w.reaper = true;
+        std::thread::Builder::new()
+            .name("sb-gpu-release".into())
+            .spawn(move || loop {
+                std::thread::sleep((idle / 4).max(Duration::from_secs(1)));
+                let mut w = warm();
+                // Nobody is drawing with it (strong count 1) and it has not been asked for lately.
+                let unused = w.service.as_ref().is_some_and(|s| Arc::strong_count(s) == 1);
+                if unused && w.used.is_some_and(|t| t.elapsed() >= idle) {
+                    let old = w.service.take();
+                    drop(w);
+                    drop(old);
+                }
+            })
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(s)
+}
+
+/// Whether the renderer currently holds a GPU device.
+pub fn service_is_warm() -> bool {
+    warm().service.is_some()
 }
 
 /// World box of one placed part (studs included).
