@@ -31,6 +31,7 @@ pub fn schema() -> Value {
 - hinge: {part, angle, at?, joint?, axis?:0, detach?:[joint ids]} turns the side holding `part` about a hinge/turntable/ball joint; `at` is the hinge piece. A complete hinge (one part holding both halves, e.g. 1927) is split into its halves first (automatic when it is the only one rigidly joining `part`).\n- split: {ids} replaces a shortcut part (complete hinge, turntable) by its pieces, same step.
 - group / subbuild: {ids, name}. hide / lock: {ids, value?:true}.
 - step: {label?} ends the construction step here (`0 STEP`). restep: {ids, after} moves parts to the end of the step that part `after` is in. add and place also take after:<part id> to put the new parts in that part's (earlier) step.
+In a batch, ids:\"last\" is everything the ops before it added or changed, not only the op just before (in the first op: what your previous edit changed).
 color is an LDraw number or a name (\"red\", \"light bluish gray\", \"lbg\").",
                 "items": {"type": "object", "properties": {"op": {"type": "string"}}, "required": ["op"]}},
             "label": {"type": "string", "description": "Short description shown with the proposal (\"left wing root\")."},
