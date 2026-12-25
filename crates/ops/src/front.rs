@@ -16,6 +16,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 const NEED_USER: &str = "--user is required for project operations: agents pass their own name (--user claude); \
 you pass --user human to change the model directly";
@@ -343,11 +344,22 @@ struct Server {
     /// Let an agent open more than one project (`sb mcp --any-project`); normally it keeps to the first.
     any_project: bool,
     lib: Mutex<Option<Arc<Library>>>,
-    /// Open projects per (agent, file), with the identity of the file each was opened from.
-    sessions: Mutex<HashMap<(String, PathBuf), (Arc<Mutex<Session>>, Option<FileId>)>>,
+    /// Open projects per (agent, file).
+    sessions: Mutex<HashMap<(String, PathBuf), Open>>,
     /// The project each agent works in.
     current: Mutex<HashMap<String, PathBuf>>,
 }
+
+struct Open {
+    session: Arc<Mutex<Session>>,
+    /// The file it was opened from.
+    file: FileId,
+    used: Instant,
+}
+
+/// A session unused for this long is closed; the agent's next call opens it again from the file,
+/// which holds all its state.
+const SESSION_IDLE: Duration = Duration::from_secs(30 * 60);
 
 /// Device and inode of a file: a project copied over an open one is a new file to reopen.
 type FileId = (u64, u64);
@@ -407,8 +419,7 @@ impl Server {
             // A project whose file is gone, or where the agent has no live drafts, no longer holds it.
             let held = lock(&self.current).get(user).filter(|c| **c != key && c.exists()).cloned();
             if let Some(cur) = held {
-                let open = lock(&self.sessions).get(&(user.to_string(), cur.clone())).map(|(s, _)| s.clone());
-                let busy = open.is_some_and(|s| lock(&s).engine.drafts.pending(user).next().is_some());
+                let busy = self.session(user, &cur).is_ok_and(|s| lock(&s).engine.drafts.pending(user).next().is_some());
                 if busy {
                     return Err(format!(
                         "{user} already works in {}. Each agent builds in one project: make other pieces as sub-builds inside it \
@@ -438,14 +449,29 @@ impl Server {
     fn session(&self, user: &str, key: &Path) -> Result<Arc<Mutex<Session>>, String> {
         let id = (user.to_string(), key.to_path_buf());
         let now = file_id(key).ok_or_else(|| format!("{} does not exist any more", key.display()))?;
-        if let Some((s, opened)) = lock(&self.sessions).get(&id) {
-            if *opened == Some(now) {
-                return Ok(s.clone());
+        if let Some(open) = lock(&self.sessions).get_mut(&id) {
+            if open.file == now {
+                open.used = Instant::now();
+                return Ok(open.session.clone());
             }
         }
-        let s = Arc::new(Mutex::new(Session::open(key, user, self.lib()?)?));
-        lock(&self.sessions).insert(id, (s.clone(), Some(now)));
-        Ok(s)
+        self.close_idle(SESSION_IDLE);
+        let session = Arc::new(Mutex::new(Session::open(key, user, self.lib()?)?));
+        lock(&self.sessions).insert(id, Open { session: session.clone(), file: now, used: Instant::now() });
+        Ok(session)
+    }
+
+    /// Close the sessions no call has used for `idle` (one in use by a call right now stays).
+    fn close_idle(&self, idle: Duration) {
+        let mut closed = Vec::new();
+        lock(&self.sessions).retain(|_, open| {
+            let keep = open.used.elapsed() < idle || Arc::strong_count(&open.session) > 1;
+            if !keep {
+                closed.push(open.session.clone());
+            }
+            keep
+        });
+        drop(closed); // writes to the projects, so not under the lock
     }
 
     fn no_project(&self, user: &str) -> String {
@@ -506,8 +532,9 @@ impl Server {
 
     /// Open projects and each agent's project, for a reload.
     fn state(&self) -> (Vec<(String, PathBuf)>, Vec<(String, PathBuf)>) {
-        let open = lock(&self.sessions).keys().cloned().collect();
-        let current = lock(&self.current).iter().map(|(u, p)| (u.clone(), p.clone())).collect();
+        let current: Vec<_> = lock(&self.current).iter().map(|(u, p)| (u.clone(), p.clone())).collect();
+        let mut open: Vec<_> = lock(&self.sessions).keys().cloned().collect();
+        open.extend(current.iter().filter(|c| !open.contains(c)).cloned().collect::<Vec<_>>()); // closed when idle
         (open, current)
     }
 
@@ -1135,6 +1162,40 @@ mod tests {
         let key = b.canonicalize().unwrap();
         let s = server.session("claude", &key).unwrap();
         assert_eq!(lock(&s).engine.drafts.pending("claude").count(), 0, "the copy has no drafts");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_idle_session_is_closed_and_the_next_call_finds_everything_again() {
+        let dir = std::env::temp_dir().join(format!("sb-front-idle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (dir.join("a.sb"), dir.join("b.sb"));
+        crate::create_project(&a, "a", None).unwrap();
+        crate::create_project(&b, "b", None).unwrap();
+        let server = Server::new("claude", false);
+        assert!(server.call("project", json!({"action": "open", "path": a})).ok);
+        let add = json!({"ops": [{"op": "add", "part": "3001", "color": 4, "at": [0, 0, 0]}], "images": false});
+        assert!(server.call("edit", add).ok);
+
+        // Not while a call uses it, nor before its time.
+        let key = a.canonicalize().unwrap();
+        let in_use = server.session("claude", &key).unwrap();
+        server.close_idle(Duration::ZERO);
+        assert_eq!(lock(&server.sessions).len(), 1);
+        drop(in_use);
+        server.close_idle(SESSION_IDLE);
+        assert_eq!(lock(&server.sessions).len(), 1);
+
+        server.close_idle(Duration::ZERO);
+        assert_eq!(lock(&server.sessions).len(), 0);
+        // A reload still knows the agent's project, and its draft still keeps it there.
+        assert_eq!(server.state().0, vec![("claude".to_string(), key)]);
+        let r = server.call("project", json!({"action": "open", "path": b}));
+        assert!(!r.ok && r.text.contains("adopt"), "{}", r.text);
+        server.close_idle(Duration::ZERO);
+        let r = server.call("edit", json!({"ops": [{"op": "paint", "ids": "last", "color": 1}], "images": false}));
+        assert!(r.ok, "{}", r.text);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
