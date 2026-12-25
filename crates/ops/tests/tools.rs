@@ -511,6 +511,31 @@ fn corner_anchors_ops_files_and_dropped_clashes() {
     assert!(r.text.contains("1 of 2 dropped"), "{}", r.text);
 }
 
+/// The body of a part on its side keeps its true size: 20 LDU wide and 8 or 24 high, whichever way
+/// those edges point.
+#[test]
+fn corner_anchors_sideways_parts_of_odd_width() {
+    let path = project("corner-sideways");
+    let mut agent = Session::open(&path, "claude", lib()).unwrap();
+    let mut origin = |part: &str, rot: Value| {
+        let n = agent.view().flat(0).len();
+        let r = call(&mut agent, "edit", json!({"images": false, "ops": [
+            {"op": "add", "free": true, "part": part, "at": [0, 0, 0], "rot": rot, "anchor": "corner"}]}));
+        assert!(r.ok, "{}", r.text);
+        agent.view().flat(0)[n].pos.to_array().map(|v| v.round() as i64)
+    };
+    // Studs to the front (-z): the part's own up (-y) turns to -z, its own z to -y.
+    let front = json!([1, 0, 0, 0, 0, -1, 0, 1, 0]);
+    // Studs to the right (+x) and to the left (-x).
+    let right = json!([0, -1, 0, 1, 0, 0, 0, 0, 1]);
+    let left = json!([0, 1, 0, -1, 0, 0, 0, 0, 1]);
+    assert_eq!(origin("3005", front.clone()), [10, -10, 0], "1x1 brick");
+    assert_eq!(origin("3623", front), [30, -10, 0], "1x3 plate");
+    assert_eq!(origin("3005", right.clone()), [24, -10, 10], "1x1 brick, studs right");
+    assert_eq!(origin("3024", right), [8, -10, 10], "1x1 plate, studs right");
+    assert_eq!(origin("3005", left), [0, -10, 10], "1x1 brick, studs left");
+}
+
 #[test]
 fn rotate_keeps_parts_on_their_turntable() {
     let path = project("turntable");

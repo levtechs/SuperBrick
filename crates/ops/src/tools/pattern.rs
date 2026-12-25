@@ -286,15 +286,19 @@ pub(crate) fn anchored(lib: &Library, mut part: PartSpec, anchor: &str) -> Resul
     match anchor {
         "origin" => Ok(part),
         "corner" => {
-            let (mut lo, mut hi) = body_box(lib, &part.name, DVec3::ZERO, part.rot).ok_or_else(|| format!("{}: no geometry to anchor by", part.name))?;
-            // Turned by quarter turns only: snap to the half-stud / half-plate grid, so parts whose
-            // mesh stops short of their footprint (wedges, tapered tiles) still land on the studs.
+            let no_box = || format!("{}: no geometry to anchor by", part.name);
             let r = part.rot.to_cols_array();
-            if r.iter().all(|v| (v.abs() - v.abs().round()).abs() < 1e-6) {
+            let (lo, hi) = if r.iter().all(|v| (v.abs() - v.abs().round()).abs() < 1e-6) {
+                // Turned by quarter turns only: snap to the half-stud / half-plate grid, so parts whose
+                // mesh stops short of their footprint (wedges, tapered tiles) still land on the studs.
+                // Snap before turning: on a sideways part, the studs run up and the plates across.
+                let (lo, hi) = body_box(lib, &part.name, DVec3::ZERO, DMat3::IDENTITY).ok_or_else(no_box)?;
                 let g = DVec3::new(10.0, 4.0, 10.0);
-                lo = (lo / g).round() * g;
-                hi = (hi / g).round() * g;
-            }
+                let (a, b) = (part.rot * ((lo / g).round() * g), part.rot * ((hi / g).round() * g));
+                (a.min(b), a.max(b))
+            } else {
+                body_box(lib, &part.name, DVec3::ZERO, part.rot).ok_or_else(no_box)?
+            };
             // y points down: the bottom of the box is its largest y.
             part.pos -= DVec3::new(lo.x, hi.y, lo.z);
             Ok(part)
