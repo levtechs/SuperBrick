@@ -1057,6 +1057,43 @@ mod tests {
     }
 
     #[test]
+    fn tool_schemas_define_required_properties() {
+        // Strict providers (such as Gemini) reject any object schema whose `required` names a
+        // field missing from `properties`.
+        fn check(schema: &Value, path: &str) {
+            let Some(obj) = schema.as_object() else { return };
+            if let Some(req) = obj.get("required").and_then(Value::as_array) {
+                let props = obj.get("properties").and_then(Value::as_object);
+                for field in req.iter().filter_map(Value::as_str) {
+                    assert!(
+                        props.is_some_and(|p| p.contains_key(field)),
+                        "{path}: required field {field:?} is not defined in properties"
+                    );
+                }
+            }
+            for (k, v) in obj {
+                if k == "properties" {
+                    if let Some(props) = v.as_object() {
+                        for (pk, pv) in props {
+                            check(pv, &format!("{path}.{pk}"));
+                        }
+                    }
+                } else if v.is_object() {
+                    check(v, &format!("{path}.{k}"));
+                } else if let Some(arr) = v.as_array() {
+                    for (i, item) in arr.iter().enumerate() {
+                        check(item, &format!("{path}.{k}[{i}]"));
+                    }
+                }
+            }
+        }
+        for tool in tool_list()["tools"].as_array().unwrap() {
+            let name = tool["name"].as_str().unwrap();
+            check(&tool["inputSchema"], name);
+        }
+    }
+
+    #[test]
     fn a_copied_over_project_is_opened_again_and_an_idle_agent_may_move_on() {
         let dir = std::env::temp_dir().join(format!("sb-front-open-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

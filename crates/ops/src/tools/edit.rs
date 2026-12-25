@@ -32,7 +32,7 @@ pub fn schema() -> Value {
 - group / subbuild: {ids, name}. hide / lock: {ids, value?:true}.
 - step: {label?} ends the construction step here (`0 STEP`). restep: {ids, after} moves parts to the end of the step that part `after` is in. add and place also take after:<part id> to put the new parts in that part's (earlier) step.
 color is an LDraw number or a name (\"red\", \"light bluish gray\", \"lbg\").",
-                "items": {"type": "object", "required": ["op"]}},
+                "items": {"type": "object", "properties": {"op": {"type": "string"}}, "required": ["op"]}},
             "label": {"type": "string", "description": "Short description shown with the proposal (\"left wing root\")."},
             "dry_run": {"type": "boolean", "description": "Check and picture the result without proposing it."},
             "step": {"type": ["boolean", "string"], "description": "End a construction step after this batch (`0 STEP` in the LDraw, labelled with the edit's label, or this text). Use one edit per instruction step."},
