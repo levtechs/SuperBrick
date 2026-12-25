@@ -880,6 +880,25 @@ mod reload {
 
     type Stamp = Option<(SystemTime, u64)>;
 
+    /// The binary as it was started (argv[0], links kept, found on PATH if bare), else this
+    /// binary. A release installed by switching a link (`~/.local/bin/sb` to a new version's
+    /// folder, as on Linux) changes what this path reaches, while the running binary's own path
+    /// (current_exe on Linux resolves links) never changes.
+    fn launched() -> Option<PathBuf> {
+        static PATH: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+        PATH.get_or_init(|| {
+            let first = PathBuf::from(std::env::args_os().next()?);
+            let path = if first.components().count() > 1 {
+                std::path::absolute(&first).ok()?
+            } else {
+                std::env::split_paths(&std::env::var_os("PATH")?).map(|d| d.join(&first)).find(|p| p.is_file())?
+            };
+            path.is_file().then_some(path)
+        })
+        .clone()
+        .or_else(|| std::env::current_exe().ok())
+    }
+
     fn stamp(path: &PathBuf) -> Stamp {
         let m = std::fs::metadata(path).ok()?;
         Some((m.modified().ok()?, m.len()))
@@ -898,7 +917,7 @@ mod reload {
             if std::env::var_os("SB_MCP_NO_RELOAD").is_some() {
                 return None;
             }
-            let mut files = vec![std::env::current_exe().ok()?];
+            let mut files = vec![launched()?];
             if let Some(dir) = ldraw::installed_share("connectors") {
                 if let Ok(entries) = std::fs::read_dir(dir.join("bench")) {
                     let mut py: Vec<PathBuf> = entries
@@ -937,9 +956,8 @@ mod reload {
     /// Replace this process with the installed binary, same arguments, handing over `h`.
     /// Returns only when that failed.
     pub fn exec(h: &Handoff) -> String {
-        let exe = match std::env::current_exe() {
-            Ok(e) => e,
-            Err(e) => return e.to_string(),
+        let Some(exe) = launched() else {
+            return "can't tell which binary to run".into();
         };
         // A binary that does not start would take the server down: try it first.
         match std::process::Command::new(&exe).arg("tools").stdin(std::process::Stdio::null()).output() {
