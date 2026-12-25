@@ -108,6 +108,25 @@ pub fn in_background<T>(f: impl FnOnce() -> T) -> T {
     out
 }
 
+/// The last full checks, newest last: the whole request (every part, pose and id) and its reply.
+static RECENT: Mutex<Vec<(String, Value)>> = Mutex::new(Vec::new());
+const RECENT_MAX: usize = 32;
+fn recent(request: &str) -> Option<Value> {
+    let mut all = RECENT.lock().unwrap_or_else(|e| e.into_inner());
+    let k = all.iter().position(|(r, _)| r == request)?;
+    let hit = all.remove(k);
+    let value = hit.1.clone();
+    all.push(hit);
+    Some(value)
+}
+fn remember(request: String, value: Value) {
+    let mut all = RECENT.lock().unwrap_or_else(|e| e.into_inner());
+    if all.len() >= RECENT_MAX {
+        all.remove(0);
+    }
+    all.push((request, value));
+}
+
 pub fn request(model: &Model, file: usize, mut action: Value) -> Result<Value> {
     if file >= model.doc.files.len() {
         return Err("unknown model file".into());
@@ -153,6 +172,7 @@ pub fn request(model: &Model, file: usize, mut action: Value) -> Result<Value> {
             }
         }
     }
+    let validate = action["action"] == "validate";
     static SERVICE: OnceLock<Mutex<Option<Backend>>> = OnceLock::new();
     // Interactive endpoint discovery must never queue behind a planner/drag solve.
     static PICK_SERVICE: OnceLock<Mutex<Option<Backend>>> = OnceLock::new();
@@ -168,10 +188,21 @@ pub fn request(model: &Model, file: usize, mut action: Value) -> Result<Value> {
         _ => &SERVICE,
         }
     };
+    // Every session checks the state it shares with the others, so most full checks repeat one
+    // that was just made: those are answered here, without waiting for the checker's process.
+    let text = action.to_string();
+    let repeats = validate && !BACKGROUND.with(|b| b.get());
+    if let Some(value) = repeats.then(|| recent(&text)).flatten() {
+        return Ok(value);
+    }
     let mut slot = service
         .get_or_init(|| Mutex::new(None))
         .lock()
         .map_err(|_| "connector service lock poisoned")?;
+    // The same check may have been made while this one waited.
+    if let Some(value) = repeats.then(|| recent(&text)).flatten() {
+        return Ok(value);
+    }
     if slot.is_none() {
         let backend = start()?;
         if std::ptr::eq(service, &BACKGROUND_SERVICE) {
@@ -182,7 +213,7 @@ pub fn request(model: &Model, file: usize, mut action: Value) -> Result<Value> {
     }
     let service = slot.as_mut().unwrap();
     let result = (|| -> Result<Value> {
-        writeln!(service.input, "{action}").map_err(|e| e.to_string())?;
+        writeln!(service.input, "{text}").map_err(|e| e.to_string())?;
         let mut line = String::new();
         service
             .output
@@ -199,6 +230,9 @@ pub fn request(model: &Model, file: usize, mut action: Value) -> Result<Value> {
     })();
     if service.child.try_wait().ok().flatten().is_some() {
         *slot = None;
+    }
+    if let (true, Ok(value)) = (repeats, &result) {
+        remember(text, value.clone());
     }
     if cacheable {
         if let Ok(value) = &result {
@@ -220,4 +254,22 @@ pub fn lower_priority(pid: u32) {
 pub fn analyze(model: &Model, file: usize) -> Result<Analysis> {
     serde_json::from_value(request(model, file, json!({"action":"analyze"}))?)
         .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_repeated_check_is_answered_from_the_last_few() {
+        assert!(recent("0").is_none());
+        for k in 0..RECENT_MAX {
+            remember(k.to_string(), json!(k));
+        }
+        assert_eq!(recent("0"), Some(json!(0)));
+        remember("new".into(), json!("new"));
+        assert_eq!(RECENT.lock().unwrap().len(), RECENT_MAX);
+        assert_eq!(recent("0"), Some(json!(0)), "used lately, so kept");
+        assert!(recent("1").is_none(), "the one unused for longest went");
+    }
 }
