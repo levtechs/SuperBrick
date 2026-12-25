@@ -181,14 +181,15 @@ fn warm() -> std::sync::MutexGuard<'static, Warm> {
 }
 
 /// The process's warm renderer: created on first use (GPU setup is the slow part) and released
-/// after [`IDLE`] without a picture.
+/// after [`IDLE`] without a picture. One whose GPU failed is replaced here.
 pub fn service() -> Result<Arc<RenderService>, String> {
     let idle = std::env::var("SB_GPU_IDLE").ok().and_then(|s| s.trim().parse::<u64>().ok()).map_or(IDLE, Duration::from_secs);
     let mut w = warm();
     w.used = Some(Instant::now());
-    if let Some(s) = &w.service {
+    if let Some(s) = w.service.as_ref().filter(|s| !s.failed()) {
         return Ok(s.clone());
     }
+    w.service = None; // before opening another: it frees the GPU memory it held
     let s = Arc::new(RenderService::new()?);
     w.service = Some(s.clone());
     if !w.reaper && !idle.is_zero() {
@@ -877,7 +878,11 @@ pub fn thumbnail_grid(lib: &Library, items: &[(String, i32, String)], cell: u32,
     let mut img = RgbaImage { width: w, height: h, pixels: vec![255; (w * h * 4) as usize] };
     for (i, (name, color, caption)) in items.iter().enumerate() {
         let (cx, cy) = ((i as u32 % cols) * cell, (i as u32 / cols) * (cell + cap_h));
-        if let Ok(t) = svc.thumbnail(lib, name, ldraw::Color(*color), cell) {
+        let thumbnail = svc.thumbnail(lib, name, ldraw::Color(*color), cell);
+        if svc.failed() {
+            return Err(thumbnail.err().unwrap_or_else(|| "the renderer failed".into()));
+        }
+        if let Ok(t) = thumbnail {
             for y in 0..t.height.min(cell) {
                 let src = (y * t.width * 4) as usize;
                 let dst = (((cy + y) * w + cx) * 4) as usize;

@@ -459,7 +459,12 @@ impl Server {
 
     fn call(&self, tool: &str, mut args: Value) -> Reply {
         let started = std::time::Instant::now();
-        let result = (|| -> Result<Reply, String> {
+        let agent = args.get("as").and_then(Value::as_str).unwrap_or(&self.user).to_string();
+        let run = || -> Result<Reply, String> {
+            #[cfg(test)]
+            if tool == "panic" {
+                panic!("on purpose");
+            }
             if !TOOLS.iter().any(|t| t.name == tool) {
                 return Err(format!("unknown tool {tool:?}"));
             }
@@ -481,7 +486,13 @@ impl Server {
             let s = self.session(&user, &key)?;
             let mut s = lock(&s);
             Ok(s.call(tool, &args))
-        })();
+        };
+        // A panic is this call's failure alone: it must not take down the thread that answers the
+        // agent's later calls. The session may be half changed, so it is opened again from the file.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).unwrap_or_else(|_| {
+            lock(&self.sessions).retain(|(user, _), _| *user != agent);
+            Err("internal error in SuperBrick (details on its stderr). The project was reopened; check its drafts before you repeat this call.".into())
+        });
         let mut reply = result.unwrap_or_else(|e| Reply::fail(e, json!({})));
         let ms = started.elapsed().as_millis() as u64;
         if let Some(o) = reply.data.as_object_mut() {
@@ -1159,6 +1170,79 @@ mod tests {
         watch.accept();
         assert!(!watch.changed());
         assert_ne!(reload::fingerprint("a"), reload::fingerprint("b"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Many calls at once by several agents in several projects, with pictures. The GPU device
+    /// dies in the middle and one agent's call panics: every call is still answered, and the
+    /// agents go on with pictures afterwards.
+    #[test]
+    fn every_call_is_answered_when_the_gpu_fails_or_a_call_panics() {
+        let dir = std::env::temp_dir().join(format!("sb-front-burst-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let server = Arc::new(Server::new("claude", false));
+        const AGENTS: usize = 6;
+        const EDITS: usize = 5;
+        let burst = |calls: Vec<(usize, &str, Value)>, during: &dyn Fn()| -> Vec<Value> {
+            let input: String = calls
+                .iter()
+                .enumerate()
+                .map(|(id, (agent, tool, args))| {
+                    let mut args = args.clone();
+                    args["as"] = json!(format!("agent-{agent}"));
+                    format!("{}\n", json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": tool, "arguments": args}}))
+                })
+                .collect();
+            let out = Arc::new(Mutex::new(Vec::new()));
+            std::thread::scope(|s| {
+                let served = s.spawn(|| {
+                    let mut lines = Lines::new(input.into_bytes(), std::io::empty());
+                    assert!(matches!(serve(&server, &mut lines, &out, None).unwrap(), Served::Closed));
+                });
+                during();
+                served.join().unwrap();
+            });
+            let out = String::from_utf8(std::mem::take(&mut *lock(&out))).unwrap();
+            let mut replies: Vec<Value> = out.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+            replies.sort_by_key(|r| r["id"].as_u64());
+            let ids: Vec<u64> = replies.iter().map(|r| r["id"].as_u64().unwrap()).collect();
+            assert_eq!(ids, (0..calls.len() as u64).collect::<Vec<_>>(), "every call has exactly one reply");
+            replies
+        };
+        let ok = |r: &Value| r["result"]["isError"] == false;
+        let pictured = |r: &Value| r["result"]["content"].as_array().unwrap().iter().any(|c| c["type"] == "image");
+        let edit = |a: usize, n: usize| (a, "edit", json!({"ops": [{"op": "add", "part": "3001", "color": 4, "at": [a * 100, n as i32 * -24, 0]}]}));
+
+        // Two agents to a project.
+        for a in 0..AGENTS {
+            let path = dir.join(format!("{}.sb", a / 2));
+            let r = burst(vec![(a, "project", json!({"action": "open", "path": path, "create": true}))], &|| ());
+            assert!(ok(&r[0]), "{}", r[0]);
+        }
+        let gpu = crate::shots::service().ok();
+        let calls = (0..EDITS).flat_map(|n| (0..AGENTS).map(move |a| (a, n))).map(|(a, n)| edit(a, n)).collect();
+        let replies = burst(calls, &|| {
+            if let Some(gpu) = &gpu {
+                gpu.gpu().device.destroy();
+            }
+        });
+        assert!(replies.iter().all(ok), "an edit does not fail for want of a picture");
+        if let Some(gpu) = gpu {
+            assert!(gpu.failed(), "the dead device was used");
+            drop(gpu);
+            let looks = burst((0..AGENTS).map(|a| (a, "look", json!({}))).collect(), &|| ());
+            assert!(looks.iter().all(|r| ok(r) && pictured(r)), "a new device draws the next pictures");
+        }
+
+        let mut calls = vec![(0, "panic", json!({}))];
+        calls.extend((0..AGENTS).map(|a| (a, "project", json!({"action": "info"}))));
+        calls.push(edit(0, EDITS));
+        let replies = burst(calls, &|| ());
+        assert!(!ok(&replies[0]) && replies[1..].iter().all(ok), "{replies:?}");
+        let key = dir.join("0.sb").canonicalize().unwrap();
+        let s = server.session("agent-0", &key).unwrap();
+        assert_eq!(lock(&s).engine.drafts.pending("agent-0").count(), EDITS + 1, "nothing was lost");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

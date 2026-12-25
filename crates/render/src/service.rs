@@ -7,8 +7,9 @@
 //! single render pass, resolves once and reads back once.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use glam::{DMat3, DVec3, Vec3};
 use ldraw::{Color, FlatPart, Library};
@@ -303,10 +304,24 @@ impl IdImage {
     }
 }
 
+/// How long a finished picture may take to come back from the GPU.
+const READBACK: Duration = Duration::from_secs(20);
+
+/// Run GPU work with wgpu's panics as errors. wgpu panics on any failure nobody handles, and on a
+/// card shared with other jobs running out of memory is ordinary.
+fn no_panic<T>(work: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or_else(|panic| {
+        let why = panic.downcast_ref::<String>().map(String::as_str).or_else(|| panic.downcast_ref::<&str>().copied());
+        Err(format!("the renderer failed: {}", why.unwrap_or("unknown error").trim()))
+    })
+}
+
 /// Warm headless renderer; see the module docs. `Send + Sync`: calls are serialised internally.
 pub struct RenderService {
     gpu: Arc<Gpu>,
     inner: Mutex<Inner>,
+    /// The device failed (out of memory, lost): see [`failed`](Self::failed).
+    failed: AtomicBool,
 }
 
 const _: fn() = || {
@@ -317,7 +332,8 @@ const _: fn() = || {
 impl RenderService {
     /// Open a headless device and set up the service.
     pub fn new() -> Result<RenderService, String> {
-        Ok(RenderService::with_gpu(Arc::new(Gpu::headless()?)))
+        let gpu = Arc::new(Gpu::headless()?);
+        no_panic(|| Ok(RenderService::with_gpu(gpu)))
     }
 
     /// A service on an existing device (shared with, say, a window).
@@ -336,11 +352,25 @@ impl RenderService {
             stats: SceneStats::default(),
             ids: None,
         };
-        RenderService { gpu, inner: Mutex::new(inner) }
+        RenderService { gpu, inner: Mutex::new(inner), failed: AtomicBool::new(false) }
     }
 
     pub fn gpu(&self) -> &Arc<Gpu> {
         &self.gpu
+    }
+
+    /// Whether a picture failed on the GPU. The device may be lost for good, so open a new service.
+    pub fn failed(&self) -> bool {
+        self.failed.load(Ordering::Acquire)
+    }
+
+    /// Draw something; a GPU failure is an error and marks the service [`failed`](Self::failed).
+    fn drawing<T>(&self, draw: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        let drawn = no_panic(draw);
+        if drawn.is_err() {
+            self.failed.store(true, Ordering::Release);
+        }
+        drawn
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -412,6 +442,18 @@ impl RenderService {
         if size.0 > limit || size.1 > limit {
             return Err(format!("image size {}x{} exceeds the GPU limit {limit}", size.0, size.1));
         }
+        self.drawing(|| self.draw_framed(lib, flat, flags, size, opts, panels))
+    }
+
+    fn draw_framed(
+        &self,
+        lib: &Library,
+        flat: &[FlatPart],
+        flags: &[(u32, u32)],
+        size: (u32, u32),
+        opts: &RenderOptions,
+        panels: impl FnOnce(&SceneFrame) -> Vec<Panel>,
+    ) -> Result<RgbaImage, String> {
         let gpu = &*self.gpu;
         let t0 = Instant::now();
         let mut guard = self.lock();
@@ -539,7 +581,7 @@ impl RenderService {
             let _ = tx.send(r);
         });
         gpu.wait();
-        rx.recv()
+        rx.recv_timeout(READBACK)
             .map_err(|e| e.to_string())?
             .map_err(|e| format!("readback map failed: {e}"))?;
         let row = (size.0 * 4) as usize;
@@ -581,6 +623,18 @@ impl RenderService {
         if size.0 == 0 || size.1 == 0 {
             return Err(format!("empty image size {}x{}", size.0, size.1));
         }
+        self.drawing(|| self.draw_ids(lib, flat, flags, panels, size, scene))
+    }
+
+    fn draw_ids(
+        &self,
+        lib: &Library,
+        flat: &[FlatPart],
+        flags: &[(u32, u32)],
+        panels: &[Panel],
+        size: (u32, u32),
+        scene: &SceneOptions,
+    ) -> Result<IdImage, String> {
         let gpu = &*self.gpu;
         let mut guard = self.lock();
         let inner = &mut *guard;
@@ -674,7 +728,7 @@ impl RenderService {
             let _ = tx.send(r);
         });
         gpu.wait();
-        rx.recv()
+        rx.recv_timeout(READBACK)
             .map_err(|e| e.to_string())?
             .map_err(|e| format!("id readback map failed: {e}"))?;
         let mut ids = Vec::with_capacity((size.0 * size.1) as usize);
