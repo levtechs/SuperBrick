@@ -22,7 +22,7 @@ use ldraw::Library;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use store::Store;
 
 pub use tools::{describe, TOOLS};
@@ -103,7 +103,6 @@ pub struct Session {
     pub images: bool,
     pub size: (u32, u32),
     pub turn: u64,
-    search: Option<search::Searcher>,
 }
 
 impl Drop for Session {
@@ -147,7 +146,6 @@ impl Session {
             images: true,
             size: (960, 720),
             turn,
-            search: None,
         };
         s.sync()?;
         Ok(s)
@@ -324,12 +322,16 @@ impl Session {
         Units::from_args(args)
     }
 
-    pub fn searcher(&mut self) -> Result<&search::Searcher> {
-        if self.search.is_none() {
-            let dir = search::data_dir();
-            self.search = Some(search::load(&dir, false).map_err(|e| format!("part search data: {e}"))?);
+    /// The part catalogue. It is large (about 100 MB) and never changes, so all sessions of the
+    /// process share one.
+    pub fn searcher(&self) -> Result<Arc<search::Searcher>> {
+        static SHARED: Mutex<Option<Arc<search::Searcher>>> = Mutex::new(None);
+        let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+        if shared.is_none() {
+            let loaded = search::load(&search::data_dir(), false).map_err(|e| format!("part search data: {e}"))?;
+            *shared = Some(Arc::new(loaded));
         }
-        Ok(self.search.as_ref().unwrap())
+        Ok(shared.clone().unwrap())
     }
 
     /// Render a shot of `model` unless pictures are off; errors become a note in the text.
